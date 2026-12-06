@@ -10,6 +10,16 @@ The DAG works on a date interval [from_date, to_date] (both inclusive):
 Idempotent: running it again for the same interval replaces that interval's rows
 instead of duplicating them.
 
+Every row carries metadata to trace it back to the load that wrote it:
+  _inserted_at     when the key (date, base, quote) first appeared in the table
+  _updated_at      when its rate last changed (= _inserted_at if it never changed)
+  _dag_run_id      Airflow run that wrote the row (find its logs in the Airflow UI)
+  _run_type        manual / scheduled / backfill / asset_triggered
+  _load_from_date  interval requested by that run (a row may belong to a larger reload)
+  _load_to_date
+  _source          exact API request URL, to replay it
+  _extracted_at    when the API was called (can be earlier than the load if it retried)
+
 Interval:
   - Manual run: trigger with params, e.g. {"from_date": "2026-11-01", "to_date": "2026-11-30"}
   - Scheduled run (daily): loads the previous day.
@@ -25,8 +35,8 @@ import urllib.parse
 import urllib.request
 from datetime import date, timedelta
 
+import pendulum
 from airflow.sdk import Param, Variable, dag, get_current_context, task
-from pendulum import datetime
 
 API_URL = "https://api.frankfurter.dev/v2/rates"
 BASE_CURRENCY = "eur"
@@ -49,9 +59,23 @@ SCHEMA_FIELDS = [
     ("rate", "FLOAT64"),
 ]
 
+# Traceability columns of the target table (NULLABLE: rows loaded before they were
+# added have no value until they are reloaded). Not part of the staging table: they
+# are filled in by the MERGE.
+METADATA_FIELDS = [
+    ("_inserted_at", "TIMESTAMP"),
+    ("_updated_at", "TIMESTAMP"),
+    ("_dag_run_id", "STRING"),
+    ("_run_type", "STRING"),
+    ("_load_from_date", "DATE"),
+    ("_load_to_date", "DATE"),
+    ("_source", "STRING"),
+    ("_extracted_at", "TIMESTAMP"),
+]
+
 
 @dag(
-    start_date=datetime(2026, 1, 1),
+    start_date=pendulum.datetime(2026, 1, 1),
     schedule="@daily",
     catchup=False,
     max_active_runs=1,  # avoid concurrent runs writing the same table
@@ -94,7 +118,7 @@ def exchange_rates_to_bq():
         return {"from_date": from_date.isoformat(), "to_date": to_date.isoformat()}
 
     @task
-    def extract(interval: dict) -> str:
+    def extract(interval: dict) -> dict:
         query = urllib.parse.urlencode(
             {
                 "from": interval["from_date"],
@@ -103,9 +127,9 @@ def exchange_rates_to_bq():
                 "quotes": QUOTE_CURRENCIES,
             }
         )
-        request = urllib.request.Request(
-            f"{API_URL}?{query}", headers={"Accept": "application/json"}
-        )
+        source = f"{API_URL}?{query}"
+        request = urllib.request.Request(source, headers={"Accept": "application/json"})
+        extracted_at = pendulum.now("UTC")
         with urllib.request.urlopen(request, timeout=60) as response:
             data = json.load(response)
 
@@ -114,8 +138,12 @@ def exchange_rates_to_bq():
         with open(raw_path, "w") as f:
             json.dump(data, f)
 
-        print(f"Fetched {len(data)} records into {raw_path}")
-        return raw_path
+        print(f"Fetched {len(data)} records from {source} into {raw_path}")
+        return {
+            "raw_path": raw_path,
+            "source": source,
+            "extracted_at": extracted_at.isoformat(),
+        }
 
     @task
     def flatten(raw_path: str) -> str:
@@ -132,9 +160,13 @@ def exchange_rates_to_bq():
         return flattened_path
 
     @task
-    def load(flattened_path: str, interval: dict):
+    def load(flattened_path: str, interval: dict, extracted: dict):
         from google.cloud import bigquery
         from google.oauth2 import service_account
+
+        context = get_current_context()
+        run_type = context["dag_run"].run_type
+        run_type = getattr(run_type, "value", run_type)  # DagRunType enum -> "manual"
 
         if os.path.getsize(flattened_path) == 0:
             # Don't wipe the interval if the API returned nothing (e.g. rates not published yet)
@@ -156,8 +188,22 @@ def exchange_rates_to_bq():
             for name, field_type in SCHEMA_FIELDS
         ]
 
+        target_schema = schema + [
+            bigquery.SchemaField(name, field_type, mode="NULLABLE")
+            for name, field_type in METADATA_FIELDS
+        ]
+
         # Make sure the target table exists (no-op if the initial load already created it)
-        client.create_table(bigquery.Table(table_ref, schema=schema), exists_ok=True)
+        table = client.create_table(
+            bigquery.Table(table_ref, schema=target_schema), exists_ok=True
+        )
+        # Add the metadata columns to a table created before they existed (no-op afterwards)
+        existing = {field.name for field in table.schema}
+        missing = [field for field in target_schema if field.name not in existing]
+        if missing:
+            table.schema = list(table.schema) + missing
+            client.update_table(table, ["schema"])
+            print(f"Added columns to {table_ref}: {[field.name for field in missing]}")
 
         # 1. Load the flattened file into a staging table (overwritten on every run)
         job_config = bigquery.LoadJobConfig(
@@ -189,16 +235,20 @@ def exchange_rates_to_bq():
             #       - you want re-runs to clean up earlier damage (e.g. duplicates)
             #       - staging may contain duplicate keys (no error, though they would
             #         be inserted as-is)
+            #       _inserted_at / _updated_at are carried over from the previous
+            #       version of each key (LEFT JOIN on the target), so they still mean
+            #       "first seen" / "rate last changed". The run metadata (_dag_run_id,
+            #       _source, ...) always points to the last run that wrote the row.
             #       Drawback: unchanged rows are rewritten too, so every row of the
             #       interval looks "new" to change tracking (CHANGES(), incremental
-            #       dbt models, an updated_at column).
+            #       dbt models).
             #
             #    B) Upsert on the key (date, base, quote) (COMMENTED OUT below):
             #       update the rate when it changed, insert new rows, leave unchanged
             #       rows untouched, delete rows of the interval missing from staging.
             #       Use it when:
-            #       - you add an updated_at / loaded_at column that should only change
-            #         when the rate really changed
+            #       - the run metadata (_dag_run_id, _source, ...) should point to the
+            #         run that last CHANGED the row, not the last one that reloaded it
             #       - downstream jobs read only changed rows (CHANGES(), incremental
             #         dbt models, CDC)
             #       Requirements: the key must be unique in staging (ensured below with
@@ -214,15 +264,44 @@ def exchange_rates_to_bq():
             sql = f"""
             MERGE `{table_ref}` AS t
             USING (
-                SELECT date, base, quote, rate
-                FROM `{staging_ref}`
-                WHERE date BETWEEN @from_date AND @to_date
+                SELECT
+                    stg.date, stg.base, stg.quote, stg.rate,
+                    -- carry over when the key first appeared (now if it is new)
+                    COALESCE(prev._inserted_at, CURRENT_TIMESTAMP()) AS _inserted_at,
+                    -- carry over when the rate last changed, unless it changes now
+                    IF(
+                        prev.rate = stg.rate,
+                        COALESCE(prev._updated_at, CURRENT_TIMESTAMP()),
+                        CURRENT_TIMESTAMP()
+                    ) AS _updated_at
+                FROM `{staging_ref}` AS stg
+                LEFT JOIN (
+                    -- current version of each key (one per key, in case of duplicates)
+                    SELECT date, base, quote, rate, _inserted_at, _updated_at
+                    FROM `{table_ref}`
+                    WHERE date BETWEEN @from_date AND @to_date
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY date, base, quote
+                        ORDER BY _inserted_at IS NULL, _inserted_at
+                    ) = 1
+                ) AS prev
+                    ON prev.date = stg.date AND prev.base = stg.base AND prev.quote = stg.quote
+                WHERE stg.date BETWEEN @from_date AND @to_date
             ) AS s
             ON FALSE
             WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
                 DELETE
             WHEN NOT MATCHED BY TARGET THEN
-                INSERT (date, base, quote, rate) VALUES (s.date, s.base, s.quote, s.rate)
+                INSERT (
+                    date, base, quote, rate,
+                    _inserted_at, _updated_at, _dag_run_id, _run_type,
+                    _load_from_date, _load_to_date, _source, _extracted_at
+                )
+                VALUES (
+                    s.date, s.base, s.quote, s.rate,
+                    s._inserted_at, s._updated_at, @dag_run_id, @run_type,
+                    @from_date, @to_date, @source, @extracted_at
+                )
             """
 
             # B) Upsert on the key (date, base, quote)
@@ -236,13 +315,32 @@ def exchange_rates_to_bq():
             #     QUALIFY ROW_NUMBER() OVER (PARTITION BY date, base, quote) = 1
             # ) AS s
             # ON t.date = s.date AND t.base = s.base AND t.quote = s.quote
-            # -- same key, different rate: update it
-            # WHEN MATCHED AND t.rate != s.rate THEN
-            #     UPDATE SET rate = s.rate
+            # -- same key, different rate (or a row loaded before the metadata
+            # -- columns existed): update it
+            # WHEN MATCHED AND (t.rate != s.rate OR t._inserted_at IS NULL) THEN
+            #     UPDATE SET
+            #         rate = s.rate,
+            #         _inserted_at = COALESCE(t._inserted_at, CURRENT_TIMESTAMP()),
+            #         _updated_at = CURRENT_TIMESTAMP(),
+            #         _dag_run_id = @dag_run_id,
+            #         _run_type = @run_type,
+            #         _load_from_date = @from_date,
+            #         _load_to_date = @to_date,
+            #         _source = @source,
+            #         _extracted_at = @extracted_at
             # -- same key, same rate: no clause applies, the row is left untouched
             # -- new key: insert it
             # WHEN NOT MATCHED BY TARGET THEN
-            #     INSERT (date, base, quote, rate) VALUES (s.date, s.base, s.quote, s.rate)
+            #     INSERT (
+            #         date, base, quote, rate,
+            #         _inserted_at, _updated_at, _dag_run_id, _run_type,
+            #         _load_from_date, _load_to_date, _source, _extracted_at
+            #     )
+            #     VALUES (
+            #         s.date, s.base, s.quote, s.rate,
+            #         CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), @dag_run_id, @run_type,
+            #         @from_date, @to_date, @source, @extracted_at
+            #     )
             # -- key of the interval no longer returned by the API: delete it
             # WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
             #     DELETE
@@ -252,6 +350,12 @@ def exchange_rates_to_bq():
                 query_parameters=[
                     bigquery.ScalarQueryParameter("from_date", "DATE", interval["from_date"]),
                     bigquery.ScalarQueryParameter("to_date", "DATE", interval["to_date"]),
+                    bigquery.ScalarQueryParameter("dag_run_id", "STRING", context["run_id"]),
+                    bigquery.ScalarQueryParameter("run_type", "STRING", str(run_type)),
+                    bigquery.ScalarQueryParameter("source", "STRING", extracted["source"]),
+                    bigquery.ScalarQueryParameter(
+                        "extracted_at", "TIMESTAMP", pendulum.parse(extracted["extracted_at"])
+                    ),
                 ]
             )
             client.query(sql, job_config=query_config).result()
@@ -264,9 +368,9 @@ def exchange_rates_to_bq():
         )
 
     interval = get_interval()
-    raw_path = extract(interval)
-    flattened_path = flatten(raw_path)
-    load(flattened_path, interval)
+    extracted = extract(interval)
+    flattened_path = flatten(extracted["raw_path"])
+    load(flattened_path, interval, extracted)
 
 
 exchange_rates_to_bq()
