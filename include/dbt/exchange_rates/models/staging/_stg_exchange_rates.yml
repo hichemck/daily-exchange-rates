@@ -1,0 +1,41 @@
+version: 2
+
+models:
+  - name: stg_exchange_rates
+    description: >
+      Clean view of the raw EUR exchange rates: one row per date, base and quote
+      currency. Currency codes are upper case ISO codes.
+    columns:
+      - name: rate_key
+        description: "Natural key: <rate_date>_<base_currency>_<quote_currency>."
+        data_tests:
+          - unique
+          - not_null
+      - name: rate_date
+        description: Date the rate applies to (ECB publication date).
+        data_tests:
+          - not_null
+      - name: base_currency
+        description: Currency the rate is expressed from (1 unit of it).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["EUR"]
+      - name: quote_currency
+        description: Currency the rate converts to.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["USD", "GBP", "CHF", "PLN"]
+      - name: rate
+        description: Units of quote_currency for 1 unit of base_currency (always > 0).
+        data_tests:
+          - not_null
+      - name: inserted_at
+        description: When the key first appeared in the raw table (null for rows loaded before metadata existed).
+      - name: updated_at
+        description: When the rate last changed in the raw table.
+      - name: dag_run_id
+        description: Airflow run of exchange_rates_to_bq that last wrote the row.

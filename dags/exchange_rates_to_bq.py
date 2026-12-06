@@ -33,6 +33,9 @@ service account key file as its value.
 
 The logic lives in include/exchange_rates (config, api, transform, bq, sql); this
 file only defines the DAG and its tasks.
+
+Downstream: a successful load updates the Asset assets.RAW_TABLE, which triggers the
+exchange_rates_dbt DAG (dbt models in include/dbt/exchange_rates, run with Cosmos).
 """
 
 import json
@@ -41,7 +44,7 @@ import os
 import pendulum
 from airflow.sdk import Param, Variable, dag, get_current_context, task
 
-from include.exchange_rates import api, config, transform
+from include.exchange_rates import api, assets, config, transform
 
 
 @dag(
@@ -117,7 +120,9 @@ def exchange_rates_to_bq():
         print(f"Flattened {len(records)} records into {flattened_path}")
         return flattened_path
 
-    @task(execution_timeout=config.LOAD_TASK_TIMEOUT)
+    # outlets: a successful load marks the raw table as updated, which triggers the
+    # exchange_rates_dbt DAG (dbt models built on top of it)
+    @task(execution_timeout=config.LOAD_TASK_TIMEOUT, outlets=[assets.RAW_TABLE])
     def load(flattened_path: str, interval: dict, extracted: dict):
         # Imported here: google-cloud-bigquery is slow to load, keep DAG parsing fast
         from include.exchange_rates import bq

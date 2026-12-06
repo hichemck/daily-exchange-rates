@@ -1,0 +1,17 @@
+# dbt project building models on top of the raw exchange rates table loaded by the
+# exchange_rates_to_bq DAG. Run by Airflow through Cosmos (dags/exchange_rates_dbt.py).
+name: exchange_rates
+version: "1.0.0"
+profile: exchange_rates
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  exchange_rates:
+    staging:
+      # Views: always reflect the raw table, nothing to refresh
+      +materialized: view
