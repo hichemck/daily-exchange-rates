@@ -4,11 +4,13 @@ Load EUR exchange rates (USD, GBP, CHF, PLN) from the Frankfurter API into BigQu
 The DAG works on a date interval [from_date, to_date] (both inclusive):
   1. extract  - fetch the rates for the interval from the API
   2. flatten  - write the records as newline-delimited JSON
-  3. load     - load the file into a staging table, then replace the interval
-                in the target table (one atomic MERGE: delete + insert)
+  3. load     - load the file into a staging table, then upsert the interval
+                into the target table (one atomic MERGE on date, base, quote:
+                update changed rates, insert new keys, delete keys no longer
+                returned, leave unchanged rows untouched)
 
-Idempotent: running it again for the same interval replaces that interval's rows
-instead of duplicating them.
+Idempotent: running it again for the same interval gives the same rows instead of
+duplicating them.
 
 Every row carries metadata to trace it back to the load that wrote it:
   _inserted_at     when the key (date, base, quote) first appeared in the table
@@ -226,7 +228,7 @@ def exchange_rates_to_bq():
             #    Two ways to write it (both idempotent: re-running an interval gives
             #    the same table):
             #
-            #    A) Replace the interval (ACTIVE): ON FALSE never matches, so every
+            #    A) Replace the interval (COMMENTED OUT below): ON FALSE never matches, so every
             #       target row of the interval is deleted and every staging row is
             #       inserted. The interval ends up exactly equal to the API response.
             #       Use it when:
@@ -243,7 +245,7 @@ def exchange_rates_to_bq():
             #       interval looks "new" to change tracking (CHANGES(), incremental
             #       dbt models).
             #
-            #    B) Upsert on the key (date, base, quote) (COMMENTED OUT below):
+            #    B) Upsert on the key (date, base, quote) (ACTIVE):
             #       update the rate when it changed, insert new rows, leave unchanged
             #       rows untouched, delete rows of the interval missing from staging.
             #       Use it when:
@@ -258,78 +260,39 @@ def exchange_rates_to_bq():
             #       It costs about the same as A: BigQuery bills bytes scanned and DML
             #       rewrites whole storage files, so skipping unchanged rows saves little.
             #
-            #    To switch, comment out the A query and uncomment the B query.
+            #    To switch, comment out the B query and uncomment the A query.
 
-            # A) Replace the interval
-            sql = f"""
-            MERGE `{table_ref}` AS t
-            USING (
-                SELECT
-                    stg.date, stg.base, stg.quote, stg.rate,
-                    -- carry over when the key first appeared (now if it is new)
-                    COALESCE(prev._inserted_at, CURRENT_TIMESTAMP()) AS _inserted_at,
-                    -- carry over when the rate last changed, unless it changes now
-                    IF(
-                        prev.rate = stg.rate,
-                        COALESCE(prev._updated_at, CURRENT_TIMESTAMP()),
-                        CURRENT_TIMESTAMP()
-                    ) AS _updated_at
-                FROM `{staging_ref}` AS stg
-                LEFT JOIN (
-                    -- current version of each key (one per key, in case of duplicates)
-                    SELECT date, base, quote, rate, _inserted_at, _updated_at
-                    FROM `{table_ref}`
-                    WHERE date BETWEEN @from_date AND @to_date
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY date, base, quote
-                        ORDER BY _inserted_at IS NULL, _inserted_at
-                    ) = 1
-                ) AS prev
-                    ON prev.date = stg.date AND prev.base = stg.base AND prev.quote = stg.quote
-                WHERE stg.date BETWEEN @from_date AND @to_date
-            ) AS s
-            ON FALSE
-            WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
-                DELETE
-            WHEN NOT MATCHED BY TARGET THEN
-                INSERT (
-                    date, base, quote, rate,
-                    _inserted_at, _updated_at, _dag_run_id, _run_type,
-                    _load_from_date, _load_to_date, _source, _extracted_at
-                )
-                VALUES (
-                    s.date, s.base, s.quote, s.rate,
-                    s._inserted_at, s._updated_at, @dag_run_id, @run_type,
-                    @from_date, @to_date, @source, @extracted_at
-                )
-            """
-
-            # B) Upsert on the key (date, base, quote)
+            # A) Replace the interval (to use it, comment out B below and uncomment this)
             # sql = f"""
             # MERGE `{table_ref}` AS t
             # USING (
-            #     SELECT date, base, quote, rate
-            #     FROM `{staging_ref}`
-            #     WHERE date BETWEEN @from_date AND @to_date
-            #     -- keep one row per key, otherwise the MERGE fails on duplicates
-            #     QUALIFY ROW_NUMBER() OVER (PARTITION BY date, base, quote) = 1
+            #     SELECT
+            #         stg.date, stg.base, stg.quote, stg.rate,
+            #         -- carry over when the key first appeared (now if it is new)
+            #         COALESCE(prev._inserted_at, CURRENT_TIMESTAMP()) AS _inserted_at,
+            #         -- carry over when the rate last changed, unless it changes now
+            #         IF(
+            #             prev.rate = stg.rate,
+            #             COALESCE(prev._updated_at, CURRENT_TIMESTAMP()),
+            #             CURRENT_TIMESTAMP()
+            #         ) AS _updated_at
+            #     FROM `{staging_ref}` AS stg
+            #     LEFT JOIN (
+            #         -- current version of each key (one per key, in case of duplicates)
+            #         SELECT date, base, quote, rate, _inserted_at, _updated_at
+            #         FROM `{table_ref}`
+            #         WHERE date BETWEEN @from_date AND @to_date
+            #         QUALIFY ROW_NUMBER() OVER (
+            #             PARTITION BY date, base, quote
+            #             ORDER BY _inserted_at IS NULL, _inserted_at
+            #         ) = 1
+            #     ) AS prev
+            #         ON prev.date = stg.date AND prev.base = stg.base AND prev.quote = stg.quote
+            #     WHERE stg.date BETWEEN @from_date AND @to_date
             # ) AS s
-            # ON t.date = s.date AND t.base = s.base AND t.quote = s.quote
-            # -- same key, different rate (or a row loaded before the metadata
-            # -- columns existed): update it
-            # WHEN MATCHED AND (t.rate != s.rate OR t._inserted_at IS NULL) THEN
-            #     UPDATE SET
-            #         rate = s.rate,
-            #         _inserted_at = COALESCE(t._inserted_at, CURRENT_TIMESTAMP()),
-            #         _updated_at = CURRENT_TIMESTAMP(),
-            #         _dag_run_id = @dag_run_id,
-            #         _run_type = @run_type,
-            #         _load_from_date = @from_date,
-            #         _load_to_date = @to_date,
-            #         _source = @source,
-            #         _extracted_at = @extracted_at
-            # -- same key, same rate: no clause applies, the row is left untouched
-            # -- new key: insert it
+            # ON FALSE
+            # WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
+            #     DELETE
             # WHEN NOT MATCHED BY TARGET THEN
             #     INSERT (
             #         date, base, quote, rate,
@@ -338,13 +301,52 @@ def exchange_rates_to_bq():
             #     )
             #     VALUES (
             #         s.date, s.base, s.quote, s.rate,
-            #         CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), @dag_run_id, @run_type,
+            #         s._inserted_at, s._updated_at, @dag_run_id, @run_type,
             #         @from_date, @to_date, @source, @extracted_at
             #     )
-            # -- key of the interval no longer returned by the API: delete it
-            # WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
-            #     DELETE
             # """
+
+            # B) Upsert on the key (date, base, quote)
+            sql = f"""
+            MERGE `{table_ref}` AS t
+            USING (
+                SELECT date, base, quote, rate
+                FROM `{staging_ref}`
+                WHERE date BETWEEN @from_date AND @to_date
+                -- keep one row per key, otherwise the MERGE fails on duplicates
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY date, base, quote) = 1
+            ) AS s
+            ON t.date = s.date AND t.base = s.base AND t.quote = s.quote
+            -- same key, different rate (or a row loaded before the metadata
+            -- columns existed): update it
+            WHEN MATCHED AND (t.rate != s.rate OR t._inserted_at IS NULL) THEN
+                UPDATE SET
+                    rate = s.rate,
+                    _inserted_at = COALESCE(t._inserted_at, CURRENT_TIMESTAMP()),
+                    _updated_at = CURRENT_TIMESTAMP(),
+                    _dag_run_id = @dag_run_id,
+                    _run_type = @run_type,
+                    _load_from_date = @from_date,
+                    _load_to_date = @to_date,
+                    _source = @source,
+                    _extracted_at = @extracted_at
+            -- same key, same rate: no clause applies, the row is left untouched
+            -- new key: insert it
+            WHEN NOT MATCHED BY TARGET THEN
+                INSERT (
+                    date, base, quote, rate,
+                    _inserted_at, _updated_at, _dag_run_id, _run_type,
+                    _load_from_date, _load_to_date, _source, _extracted_at
+                )
+                VALUES (
+                    s.date, s.base, s.quote, s.rate,
+                    CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), @dag_run_id, @run_type,
+                    @from_date, @to_date, @source, @extracted_at
+                )
+            -- key of the interval no longer returned by the API: delete it
+            WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
+                DELETE
+            """
 
             query_config = bigquery.QueryJobConfig(
                 query_parameters=[
@@ -358,13 +360,16 @@ def exchange_rates_to_bq():
                     ),
                 ]
             )
-            client.query(sql, job_config=query_config).result()
+            merge_job = client.query(sql, job_config=query_config)
+            merge_job.result()
         finally:
             client.delete_table(staging_ref, not_found_ok=True)
 
+        stats = merge_job.dml_stats
         print(
-            f"Replaced {interval['from_date']} -> {interval['to_date']} in {table_ref} "
-            f"with {load_job.output_rows} rows"
+            f"Merged {interval['from_date']} -> {interval['to_date']} into {table_ref}: "
+            f"{stats.inserted_row_count} inserted, {stats.updated_row_count} updated, "
+            f"{stats.deleted_row_count} deleted"
         )
 
     interval = get_interval()
