@@ -14,8 +14,9 @@ Interval:
   - Manual run: trigger with params, e.g. {"from_date": "2026-11-01", "to_date": "2026-11-30"}
   - Scheduled run (daily): loads the previous day.
 
-Authentication uses Google Application Default Credentials: set
-GOOGLE_APPLICATION_CREDENTIALS in .env to a service account key file.
+Authentication uses a service account key stored as a JSON Airflow Variable
+named "bq_loader_sacc_key" (Admin -> Variables): paste the full content of the
+service account key file as its value.
 """
 
 import json
@@ -24,7 +25,7 @@ import urllib.parse
 import urllib.request
 from datetime import date, timedelta
 
-from airflow.sdk import Param, dag, get_current_context, task
+from airflow.sdk import Param, Variable, dag, get_current_context, task
 from pendulum import datetime
 
 API_URL = "https://api.frankfurter.dev/v2/rates"
@@ -33,7 +34,10 @@ QUOTE_CURRENCIES = "usd,gbp,chf,pln"
 
 PROJECT_ID = os.getenv("BQ_PROJECT_ID", "cedar-league-516812-u6")
 DATASET_ID = os.getenv("BQ_DATASET_ID", "exchange_rates")
-TABLE_ID = os.getenv("BQ_TABLE_ID", "daily_exchange_rates")
+TABLE_ID = os.getenv("BQ_TABLE_ID", "daily_exchange_rates_raw")
+
+# Airflow Variable holding the service account key (JSON) used to write to BigQuery
+SA_KEY_VARIABLE = "bq_loader_sacc_key"
 
 # Where intermediate files are written (shared by tasks when running locally with astro dev)
 DATA_DIR = "/tmp/exchange_rates"
@@ -130,13 +134,18 @@ def exchange_rates_to_bq():
     @task
     def load(flattened_path: str, interval: dict):
         from google.cloud import bigquery
+        from google.oauth2 import service_account
 
         if os.path.getsize(flattened_path) == 0:
             # Don't wipe the interval if the API returned nothing (e.g. rates not published yet)
             print("No records for this interval, nothing to load")
             return
 
-        client = bigquery.Client(project=PROJECT_ID)
+        sa_key = Variable.get(SA_KEY_VARIABLE, deserialize_json=True)
+        credentials = service_account.Credentials.from_service_account_info(
+            sa_key, scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        client = bigquery.Client(project=PROJECT_ID, credentials=credentials)
         table_ref = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
         staging_ref = (
             f"{table_ref}_staging_"
