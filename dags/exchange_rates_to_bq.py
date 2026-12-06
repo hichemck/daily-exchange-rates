@@ -5,7 +5,7 @@ The DAG works on a date interval [from_date, to_date] (both inclusive):
   1. extract  - fetch the rates for the interval from the API
   2. flatten  - write the records as newline-delimited JSON
   3. load     - load the file into a staging table, then replace the interval
-                in the target table (DELETE + INSERT in one transaction)
+                in the target table (one atomic MERGE: delete + insert)
 
 Idempotent: running it again for the same interval replaces that interval's rows
 instead of duplicating them.
@@ -172,20 +172,82 @@ def exchange_rates_to_bq():
         print(f"Loaded {load_job.output_rows} rows into {staging_ref}")
 
         try:
-            # 2. Replace the interval in the target table atomically
+            # 2. Write the interval into the target table with a single MERGE statement.
+            #    A single DML statement is atomic, and unlike a multi-statement
+            #    transaction, BigQuery retries it by itself when it conflicts with
+            #    another update of the table.
+            #
+            #    Two ways to write it (both idempotent: re-running an interval gives
+            #    the same table):
+            #
+            #    A) Replace the interval (ACTIVE): ON FALSE never matches, so every
+            #       target row of the interval is deleted and every staging row is
+            #       inserted. The interval ends up exactly equal to the API response.
+            #       Use it when:
+            #       - the table is raw data that should mirror the source
+            #       - rows can disappear from the source (they are removed here too)
+            #       - you want re-runs to clean up earlier damage (e.g. duplicates)
+            #       - staging may contain duplicate keys (no error, though they would
+            #         be inserted as-is)
+            #       Drawback: unchanged rows are rewritten too, so every row of the
+            #       interval looks "new" to change tracking (CHANGES(), incremental
+            #       dbt models, an updated_at column).
+            #
+            #    B) Upsert on the key (date, base, quote) (COMMENTED OUT below):
+            #       update the rate when it changed, insert new rows, leave unchanged
+            #       rows untouched, delete rows of the interval missing from staging.
+            #       Use it when:
+            #       - you add an updated_at / loaded_at column that should only change
+            #         when the rate really changed
+            #       - downstream jobs read only changed rows (CHANGES(), incremental
+            #         dbt models, CDC)
+            #       Requirements: the key must be unique in staging (ensured below with
+            #       QUALIFY, otherwise the MERGE fails because a target row may match
+            #       only one source row) and in the target (existing duplicates are
+            #       not cleaned up, they are all matched and updated).
+            #       It costs about the same as A: BigQuery bills bytes scanned and DML
+            #       rewrites whole storage files, so skipping unchanged rows saves little.
+            #
+            #    To switch, comment out the A query and uncomment the B query.
+
+            # A) Replace the interval
             sql = f"""
-            BEGIN TRANSACTION;
-
-            DELETE FROM `{table_ref}`
-            WHERE date BETWEEN @from_date AND @to_date;
-
-            INSERT INTO `{table_ref}` (date, base, quote, rate)
-            SELECT date, base, quote, rate
-            FROM `{staging_ref}`
-            WHERE date BETWEEN @from_date AND @to_date;
-
-            COMMIT TRANSACTION;
+            MERGE `{table_ref}` AS t
+            USING (
+                SELECT date, base, quote, rate
+                FROM `{staging_ref}`
+                WHERE date BETWEEN @from_date AND @to_date
+            ) AS s
+            ON FALSE
+            WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
+                DELETE
+            WHEN NOT MATCHED BY TARGET THEN
+                INSERT (date, base, quote, rate) VALUES (s.date, s.base, s.quote, s.rate)
             """
+
+            # B) Upsert on the key (date, base, quote)
+            # sql = f"""
+            # MERGE `{table_ref}` AS t
+            # USING (
+            #     SELECT date, base, quote, rate
+            #     FROM `{staging_ref}`
+            #     WHERE date BETWEEN @from_date AND @to_date
+            #     -- keep one row per key, otherwise the MERGE fails on duplicates
+            #     QUALIFY ROW_NUMBER() OVER (PARTITION BY date, base, quote) = 1
+            # ) AS s
+            # ON t.date = s.date AND t.base = s.base AND t.quote = s.quote
+            # -- same key, different rate: update it
+            # WHEN MATCHED AND t.rate != s.rate THEN
+            #     UPDATE SET rate = s.rate
+            # -- same key, same rate: no clause applies, the row is left untouched
+            # -- new key: insert it
+            # WHEN NOT MATCHED BY TARGET THEN
+            #     INSERT (date, base, quote, rate) VALUES (s.date, s.base, s.quote, s.rate)
+            # -- key of the interval no longer returned by the API: delete it
+            # WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
+            #     DELETE
+            # """
+
             query_config = bigquery.QueryJobConfig(
                 query_parameters=[
                     bigquery.ScalarQueryParameter("from_date", "DATE", interval["from_date"]),
