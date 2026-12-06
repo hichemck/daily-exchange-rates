@@ -33,6 +33,9 @@ service account key file as its value.
 
 import json
 import os
+import random
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, timedelta
@@ -50,6 +53,36 @@ TABLE_ID = os.getenv("BQ_TABLE_ID", "daily_exchange_rates_raw")
 
 # Airflow Variable holding the service account key (JSON) used to write to BigQuery
 SA_KEY_VARIABLE = "bq_loader_sacc_key"
+
+# Timeouts. Two layers:
+#  - inner timeouts (API request, BigQuery calls and jobs) make a stuck call fail with
+#    a clear error, and cancel the BigQuery job on Google's side (a job keeps running
+#    if only Airflow gives up on it);
+#  - execution_timeout on each task is the safety net: Airflow kills the task if it
+#    runs longer, whatever it is stuck on. It applies per attempt; retries start over.
+API_TIMEOUT = timedelta(seconds=60)  # API connection / response wait
+BQ_API_TIMEOUT = timedelta(seconds=60)  # one BigQuery API call (create/update/delete table)
+BQ_JOB_TIMEOUT = timedelta(minutes=10)  # one BigQuery job (load into staging, MERGE)
+
+SHORT_TASK_TIMEOUT = timedelta(minutes=2)  # get_interval, flatten: local work only
+EXTRACT_TASK_TIMEOUT = timedelta(minutes=6)  # API request, with its retries (worst ~4.5 min)
+LOAD_TASK_TIMEOUT = timedelta(minutes=30)  # 2 BigQuery jobs + table calls
+DAG_RUN_TIMEOUT = timedelta(hours=3)  # whole run, all task retries included
+
+# Retries with exponential backoff. Two layers as well:
+#  - inside a task, transient errors (network, rate limits, 5xx) are retried within
+#    seconds, so a short glitch doesn't fail the task;
+#  - Airflow retries the whole task with growing delays if it still fails, giving a
+#    longer outage time to pass. Each delay gets random jitter from Airflow.
+API_MAX_ATTEMPTS = 4  # 1 call + 3 retries
+API_BACKOFF_INITIAL = timedelta(seconds=2)  # then 4 s, 8 s, ... (with jitter)
+API_BACKOFF_MAX = timedelta(seconds=30)
+BQ_RETRY_TIMEOUT = timedelta(minutes=2)  # total time retrying one BigQuery API call
+
+TASK_RETRIES = 3
+TASK_RETRY_DELAY = timedelta(minutes=2)  # then about 4 min, 8 min
+TASK_RETRY_BACKOFF = 2.0  # multiplier between two Airflow retries
+TASK_MAX_RETRY_DELAY = timedelta(minutes=20)
 
 # Where intermediate files are written (shared by tasks when running locally with astro dev)
 DATA_DIR = "/tmp/exchange_rates"
@@ -76,12 +109,55 @@ METADATA_FIELDS = [
 ]
 
 
+def fetch_json(url: str):
+    """GET a JSON document, retrying transient failures with exponential backoff.
+
+    Retried: network errors, timeouts, HTTP 429 (rate limited) and 5xx (server side).
+    Not retried: other HTTP errors (e.g. 400, 404), which won't fix themselves.
+    """
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+        retry_after = None
+        try:
+            with urllib.request.urlopen(request, timeout=API_TIMEOUT.total_seconds()) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as e:  # subclass of URLError: catch it first
+            if e.code != 429 and e.code < 500:
+                raise
+            error = e
+            retry_after = e.headers.get("Retry-After")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            error = e
+
+        if attempt == API_MAX_ATTEMPTS:
+            raise error
+
+        # 2 s, 4 s, 8 s, ... capped, with jitter so parallel clients don't retry in sync
+        backoff = min(
+            API_BACKOFF_INITIAL.total_seconds() * 2 ** (attempt - 1),
+            API_BACKOFF_MAX.total_seconds(),
+        )
+        delay = backoff / 2 + random.uniform(0, backoff / 2)
+        if retry_after and retry_after.isdigit():  # the server says how long to wait
+            delay = min(max(delay, int(retry_after)), API_BACKOFF_MAX.total_seconds())
+        print(f"Attempt {attempt}/{API_MAX_ATTEMPTS} failed ({error}), retrying in {delay:.1f} s")
+        time.sleep(delay)
+
+
 @dag(
     start_date=pendulum.datetime(2026, 1, 1),
     schedule="@daily",
     catchup=False,
     max_active_runs=1,  # avoid concurrent runs writing the same table
-    default_args={"retries": 2, "retry_delay": timedelta(minutes=5)},
+    dagrun_timeout=DAG_RUN_TIMEOUT,  # fail the run if it is still going after this
+    default_args={
+        "retries": TASK_RETRIES,
+        "retry_delay": TASK_RETRY_DELAY,
+        "retry_exponential_backoff": TASK_RETRY_BACKOFF,
+        "max_retry_delay": TASK_MAX_RETRY_DELAY,
+        # default for any task without its own execution_timeout
+        "execution_timeout": SHORT_TASK_TIMEOUT,
+    },
     tags=["exchange_rates", "bigquery"],
     params={
         "from_date": Param(
@@ -99,7 +175,7 @@ METADATA_FIELDS = [
     },
 )
 def exchange_rates_to_bq():
-    @task
+    @task(execution_timeout=SHORT_TASK_TIMEOUT)
     def get_interval() -> dict:
         context = get_current_context()
         params = context["params"]
@@ -119,7 +195,7 @@ def exchange_rates_to_bq():
         print(f"Interval: {from_date} -> {to_date}")
         return {"from_date": from_date.isoformat(), "to_date": to_date.isoformat()}
 
-    @task
+    @task(execution_timeout=EXTRACT_TASK_TIMEOUT)
     def extract(interval: dict) -> dict:
         query = urllib.parse.urlencode(
             {
@@ -130,10 +206,8 @@ def exchange_rates_to_bq():
             }
         )
         source = f"{API_URL}?{query}"
-        request = urllib.request.Request(source, headers={"Accept": "application/json"})
         extracted_at = pendulum.now("UTC")
-        with urllib.request.urlopen(request, timeout=60) as response:
-            data = json.load(response)
+        data = fetch_json(source)
 
         os.makedirs(DATA_DIR, exist_ok=True)
         raw_path = f"{DATA_DIR}/raw_{interval['from_date']}_{interval['to_date']}.json"
@@ -147,7 +221,7 @@ def exchange_rates_to_bq():
             "extracted_at": extracted_at.isoformat(),
         }
 
-    @task
+    @task(execution_timeout=SHORT_TASK_TIMEOUT)
     def flatten(raw_path: str) -> str:
         # Flatten json records: one JSON object per line (newline-delimited JSON for BigQuery)
         with open(raw_path) as f:
@@ -161,10 +235,20 @@ def exchange_rates_to_bq():
         print(f"Flattened {len(json_data)} records into {flattened_path}")
         return flattened_path
 
-    @task
+    @task(execution_timeout=LOAD_TASK_TIMEOUT)
     def load(flattened_path: str, interval: dict, extracted: dict):
         from google.cloud import bigquery
+        from google.cloud.bigquery.retry import DEFAULT_JOB_RETRY, DEFAULT_RETRY
         from google.oauth2 import service_account
+
+        # BigQuery's built-in retry policies (exponential backoff 1 s -> 60 s, on
+        # transient errors only), bounded so they fit within the task timeout:
+        #  - bq_retry: one API call (create/update/delete table, polling a job)
+        #  - bq_job_retry: re-submits the whole MERGE if it fails with a transient
+        #    error (e.g. backendError, rateLimitExceeded); safe because the MERGE is
+        #    idempotent
+        bq_retry = DEFAULT_RETRY.with_timeout(BQ_RETRY_TIMEOUT.total_seconds())
+        bq_job_retry = DEFAULT_JOB_RETRY.with_timeout(BQ_JOB_TIMEOUT.total_seconds())
 
         context = get_current_context()
         run_type = context["dag_run"].run_type
@@ -197,14 +281,19 @@ def exchange_rates_to_bq():
 
         # Make sure the target table exists (no-op if the initial load already created it)
         table = client.create_table(
-            bigquery.Table(table_ref, schema=target_schema), exists_ok=True
+            bigquery.Table(table_ref, schema=target_schema),
+            exists_ok=True,
+            retry=bq_retry,
+            timeout=BQ_API_TIMEOUT.total_seconds(),
         )
         # Add the metadata columns to a table created before they existed (no-op afterwards)
         existing = {field.name for field in table.schema}
         missing = [field for field in target_schema if field.name not in existing]
         if missing:
             table.schema = list(table.schema) + missing
-            client.update_table(table, ["schema"])
+            client.update_table(
+                table, ["schema"], retry=bq_retry, timeout=BQ_API_TIMEOUT.total_seconds()
+            )
             print(f"Added columns to {table_ref}: {[field.name for field in missing]}")
 
         # 1. Load the flattened file into a staging table (overwritten on every run)
@@ -213,10 +302,17 @@ def exchange_rates_to_bq():
             source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
             create_disposition=bigquery.CreateDisposition.CREATE_IF_NEEDED,
+            # BigQuery cancels the job itself if it runs longer
+            job_timeout_ms=int(BQ_JOB_TIMEOUT.total_seconds() * 1000),
         )
         with open(flattened_path, "rb") as f:
-            load_job = client.load_table_from_file(f, staging_ref, job_config=job_config)
-        load_job.result()
+            load_job = client.load_table_from_file(
+                f, staging_ref, job_config=job_config, timeout=BQ_API_TIMEOUT.total_seconds()
+            )
+        # Wait a bit longer than the job timeout, so a slow job fails with BigQuery's
+        # own "job timed out" error rather than a client-side wait timeout
+        # (the file upload itself is retried by the client, up to 6 times)
+        load_job.result(retry=bq_retry, timeout=(BQ_JOB_TIMEOUT + BQ_API_TIMEOUT).total_seconds())
         print(f"Loaded {load_job.output_rows} rows into {staging_ref}")
 
         try:
@@ -358,12 +454,26 @@ def exchange_rates_to_bq():
                     bigquery.ScalarQueryParameter(
                         "extracted_at", "TIMESTAMP", pendulum.parse(extracted["extracted_at"])
                     ),
-                ]
+                ],
+                job_timeout_ms=int(BQ_JOB_TIMEOUT.total_seconds() * 1000),
             )
-            merge_job = client.query(sql, job_config=query_config)
-            merge_job.result()
+            merge_job = client.query(
+                sql,
+                job_config=query_config,
+                retry=bq_retry,
+                job_retry=bq_job_retry,
+                timeout=BQ_API_TIMEOUT.total_seconds(),
+            )
+            merge_job.result(
+                retry=bq_retry, timeout=(BQ_JOB_TIMEOUT + BQ_API_TIMEOUT).total_seconds()
+            )
         finally:
-            client.delete_table(staging_ref, not_found_ok=True)
+            client.delete_table(
+                staging_ref,
+                not_found_ok=True,
+                retry=bq_retry,
+                timeout=BQ_API_TIMEOUT.total_seconds(),
+            )
 
         stats = merge_job.dml_stats
         print(
