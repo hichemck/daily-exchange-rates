@@ -18,6 +18,8 @@ from types import SimpleNamespace
 import pytest
 from airflow.dag_processing.dagbag import DagBag
 
+from include.exchange_rates import config
+
 DAG_ID = "exchange_rates_to_bq"
 DAG_FILE = os.path.join(
     os.path.dirname(__file__), "..", "..", "dags", "exchange_rates_to_bq.py"
@@ -47,8 +49,8 @@ def extracted(dag, tmp_path_factory):
     """Run the extract task once against the real API, writing into a temp folder."""
     extract = task_function(dag, "extract")
     with pytest.MonkeyPatch.context() as mp:
-        # extract writes its file into the DAG module's DATA_DIR
-        mp.setitem(extract.__globals__, "DATA_DIR", str(tmp_path_factory.mktemp("data")))
+        # extract writes its file into config.DATA_DIR
+        mp.setattr(config, "DATA_DIR", str(tmp_path_factory.mktemp("data")))
         result = extract(INTERVAL)
 
     with open(result["raw_path"]) as f:
@@ -98,7 +100,11 @@ class FakeBigQueryClient:
 
 @pytest.fixture
 def fake_bigquery(dag, monkeypatch):
-    """Replace BigQuery, the credentials and the Airflow context used by the load task."""
+    """Replace BigQuery, the credentials and the Airflow context used by the load task.
+
+    The load task reads the Variable and the context (patched in the DAG module) and
+    calls include/exchange_rates/bq.py, which uses google-cloud-bigquery (patched).
+    """
     from google.cloud import bigquery
     from google.oauth2 import service_account
 
@@ -151,8 +157,7 @@ def test_staging_table_gets_all_records_from_api_response(dag, extracted, fake_b
     destination, job_config, content = client.loads[0]
 
     # Loaded into this interval's staging table, replacing what was there
-    module = load.__globals__
-    table_ref = f"{module['PROJECT_ID']}.{module['DATASET_ID']}.{module['TABLE_ID']}"
+    table_ref = f"{config.PROJECT_ID}.{config.DATASET_ID}.{config.TABLE_ID}"
     assert destination == f"{table_ref}_staging_19990104_19990115"
     assert job_config.write_disposition == "WRITE_TRUNCATE"
 
