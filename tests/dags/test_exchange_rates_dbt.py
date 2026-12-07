@@ -1,7 +1,7 @@
 """
 Tests for the exchange_rates_dbt DAG (dbt models run with Cosmos).
 
-Parsing the DAG runs `dbt ls` on include/dbt/exchange_rates, so these tests also
+Parsing the DAG runs `dbt ls` on dbt_projects/exchange_rates, so these tests also
 check that the dbt project and profiles.yml are valid. No BigQuery access needed.
 
 Run them with:  astro dev pytest tests/dags/test_exchange_rates_dbt.py

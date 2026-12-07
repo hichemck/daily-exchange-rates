@@ -35,7 +35,7 @@ The logic lives in include/exchange_rates (config, api, transform, bq, sql); thi
 file only defines the DAG and its tasks.
 
 Downstream: a successful load updates the Asset assets.RAW_TABLE, which triggers the
-exchange_rates_dbt DAG (dbt models in include/dbt/exchange_rates, run with Cosmos).
+exchange_rates_dbt DAG (dbt models in dbt_projects/exchange_rates, run with Cosmos).
 """
 
 import json

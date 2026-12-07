@@ -9,7 +9,9 @@ Cosmos turns every dbt model into Airflow tasks: one task group per model, runni
 `dbt run` then `dbt test` for it, so a failing test stops the models built on top
 of it and shows exactly which model / test failed.
 
-dbt project: include/dbt/exchange_rates (models, tests, profiles.yml).
+dbt project: dbt_projects/exchange_rates (models, tests, profiles.yml), a standalone
+project that can also be run locally (see its README.md); Airflow uses its "prod"
+target.
 dbt runs from its own virtualenv (dbt_venv, built in the Dockerfile) to keep its
 dependencies apart from Airflow's.
 
@@ -29,7 +31,7 @@ from cosmos.constants import LoadMode, TestBehavior
 from include.exchange_rates import assets, config
 
 AIRFLOW_HOME = Path(os.getenv("AIRFLOW_HOME", "/usr/local/airflow"))
-DBT_PROJECT_DIR = AIRFLOW_HOME / "include" / "dbt" / "exchange_rates"
+DBT_PROJECT_DIR = AIRFLOW_HOME / "dbt_projects" / "exchange_rates"
 DBT_EXECUTABLE = AIRFLOW_HOME / "dbt_venv" / "bin" / "dbt"
 
 exchange_rates_dbt = DbtDag(
