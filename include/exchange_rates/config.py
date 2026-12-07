@@ -6,7 +6,7 @@ from datetime import timedelta
 # --- Source: Frankfurter API
 API_URL = "https://api.frankfurter.dev/v2/rates"
 BASE_CURRENCY = "eur"
-QUOTE_CURRENCIES = "usd,gbp,chf,pln"
+QUOTE_CURRENCIES = "usd,gbp,chf,pln,aed,zar,aud,cad"  # comma-separated list of currencies to fetch
 
 # --- Destination: BigQuery
 PROJECT_ID = os.getenv("BQ_PROJECT_ID", "cedar-league-516812-u6")

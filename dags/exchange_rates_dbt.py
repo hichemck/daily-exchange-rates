@@ -8,6 +8,7 @@ backfill) are batched into one run.
 Cosmos turns every dbt model into Airflow tasks: one task group per model, running
 `dbt run` then `dbt test` for it, so a failing test stops the models built on top
 of it and shows exactly which model / test failed.
+Tests reading several models run in their own task, after all of those models.
 
 dbt project: dbt_projects/exchange_rates (models, tests, profiles.yml), a standalone
 project that can also be run locally (see its README.md); Airflow uses its "prod"
@@ -58,6 +59,12 @@ exchange_rates_dbt = DbtDag(
         load_method=LoadMode.DBT_LS,
         # test each model right after building it
         test_behavior=TestBehavior.AFTER_EACH,
+        # A test reading several models (e.g. a mart and its staging model) runs in
+        # its own task, after all of them are built. Otherwise it would run with the
+        # tests of each of its models (`dbt test --select <model>` includes every test
+        # touching the model), i.e. also right after the first one, before the others
+        # are built or rebuilt.
+        should_detach_multiple_parents_tests=True,
     ),
     operator_args={
         # keep the worker's environment too (PATH, BQ_PROJECT_ID, ...)

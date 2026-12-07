@@ -2,7 +2,8 @@ import json
 import urllib.request
 
 # Initial load: all EUR exchange rates since 1999-01-01 for USD, GBP, CHF and PLN
-URL = "https://api.frankfurter.dev/v2/rates?from=1999-01-01&base=eur&quotes=usd,gbp,chf,pln"
+# URL = "https://api.frankfurter.dev/v2/rates?from=1999-01-01&base=eur&quotes=usd,gbp,chf,pln,zar,vnd"
+URL = "https://api.frankfurter.dev/v2/rates?from=1999-01-01&base=eur&quotes=usd,cad"
 OUTPUT_FILE_PATH = "initial_data.json"
 
 

@@ -1,5 +1,5 @@
 """
-Load EUR exchange rates (USD, GBP, CHF, PLN) from the Frankfurter API into BigQuery.
+Load EUR exchange rates (USD, GBP, CHF, PLN, AED, ZAR, AUD, CAD) from the Frankfurter API into BigQuery.
 
 The DAG works on a date interval [from_date, to_date] (both inclusive):
   1. get_interval - resolve the interval from the params or the run date

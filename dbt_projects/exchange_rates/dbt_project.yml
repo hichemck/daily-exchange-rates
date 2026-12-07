@@ -16,7 +16,7 @@ vars:
   # tests/assert_fct_daily_exchange_rates_all_currencies.sql. Keep in sync with
   # QUOTE_CURRENCIES in include/exchange_rates/config.py (what the loader fetches)
   # and with the accepted_values tests of the models.
-  quote_currencies: ["USD", "GBP", "CHF", "PLN"]
+  quote_currencies: ["USD", "GBP", "CHF", "PLN", "AED", "ZAR", "AUD", "CAD"]
 
 models:
   exchange_rates:

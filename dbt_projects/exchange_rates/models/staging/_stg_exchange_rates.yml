@@ -29,7 +29,7 @@ models:
           - not_null
           - accepted_values:
               arguments:
-                values: ["USD", "GBP", "CHF", "PLN"]
+                values: ["USD", "GBP", "CHF", "PLN", "AED", "ZAR", "AUD", "CAD"]
       - name: rate
         description: Units of quote_currency for 1 unit of base_currency (always > 0).
         data_tests:
