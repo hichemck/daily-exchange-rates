@@ -1,27 +1,13 @@
 -- Clean, typed rates: one row per date, base and quote.
 --
--- Incremental: each run reads only the raw rows inserted or updated since the last
--- run (raw _updated_at, set by the loader's MERGE whenever a key is inserted or its
--- rate changes) and merges them on rate_key: new keys are inserted, changed rates
--- overwrite the existing row.
---
--- The filter looks back a few hours before the latest updated_at already loaded
--- (var stg_exchange_rates_lookback_hours), in case a load committed after the last
--- dbt run with an earlier _updated_at (the MERGE's start time). Re-reading rows is
--- harmless: the merge on rate_key is idempotent.
---
--- Not picked up incrementally (run with --full-refresh to resync):
---  - keys deleted from the raw table (the loader deletes keys of an interval that
---    the API no longer returns)
---  - raw rows loaded before the metadata columns existed (_updated_at is null) and
---    not rewritten since: they are only read by the first / full-refresh build
+-- Materialized as a table rebuilt in full on each run: it always matches the raw
+-- table, including rates the loader corrected or deleted in past intervals. The
+-- data is small (dates x currencies), so a full rebuild costs about as much as an
+-- incremental one would.
 
 {{
     config(
-        materialized='incremental',
-        incremental_strategy='merge',
-        unique_key='rate_key',
-        on_schema_change='append_new_columns',
+        materialized='table',
         partition_by={
             'field': 'rate_date',
             'data_type': 'date',
@@ -34,16 +20,6 @@
 with source as (
 
     select * from {{ source('exchange_rates_raw', 'daily_exchange_rates_raw') }}
-
-    {% if is_incremental() %}
-    where _updated_at > (
-        select timestamp_sub(
-            coalesce(max(updated_at), timestamp('1970-01-01')),
-            interval {{ var('stg_exchange_rates_lookback_hours', 3) }} hour
-        )
-        from {{ this }}
-    )
-    {% endif %}
 
 )
 

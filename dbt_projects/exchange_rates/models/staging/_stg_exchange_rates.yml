@@ -3,10 +3,9 @@ version: 2
 models:
   - name: stg_exchange_rates
     description: >
-      Clean, incremental table of the raw EUR exchange rates: one row per date,
-      base and quote currency. Currency codes are upper case ISO codes. Each run
-      merges the raw rows inserted or updated since the last run (on rate_key);
-      deletions in the raw table need a --full-refresh.
+      Clean table of the raw EUR exchange rates: one row per date, base and quote
+      currency. Currency codes are upper case ISO codes. Rebuilt in full on each
+      run, so it always matches the raw table.
     columns:
       - name: rate_key
         description: "Natural key: <rate_date>_<base_currency>_<quote_currency>."

@@ -37,7 +37,7 @@ Then, from this folder (dbt finds `profiles.yml` here):
 dbt debug                                   # check the connection
 dbt build                                   # run + test every model, in exchange_rates_dev
 dbt build -s stg_exchange_rates             # one model
-dbt build -s stg_exchange_rates --full-refresh   # rebuild an incremental model from scratch
+dbt build -s +fct_daily_exchange_rates      # a model and everything it depends on
 ```
 
 The service account needs to be able to read the raw table and to create tables in
