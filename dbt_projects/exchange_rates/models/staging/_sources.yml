@@ -13,3 +13,14 @@ sources:
           EUR exchange rates from the Frankfurter API, one row per date, base and
           quote currency, upserted by interval. Columns starting with _ are load
           metadata.
+        # Freshness of the data itself (latest rate date), not of the last load: a
+        # load that succeeds without bringing new dates doesn't make it fresh.
+        # Checked every day by the exchange_rates_freshness DAG (`dbt source
+        # freshness`, which fails on error, not on warn). The latest date is normally
+        # yesterday: warn when a day is missing, fail when two are (the daily runs
+        # reload the last 7 days, so a single missed day catches up by itself).
+        config:
+          loaded_at_field: "timestamp(date)"
+          freshness:
+            warn_after: {count: 2, period: day}
+            error_after: {count: 3, period: day}

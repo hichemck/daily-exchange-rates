@@ -1,87 +1,46 @@
-"""MERGE statements writing an interval from the staging table into the target table.
+"""MERGE statement writing an interval from the staging table into the target table.
 
 Templates: {target} and {staging} are the full table names; @from_date, @to_date,
-@dag_run_id, @run_type, @source and @extracted_at are query parameters.
+@base, @quotes, @dag_run_id, @run_type, @source and @extracted_at are query
+parameters.
+
+Deletes are limited to the interval AND to the base / quote currencies the run
+requested (@base, @quotes): a target row is only deleted if the API was asked for it
+and didn't return it. Rows of other currencies are never touched, e.g. the history
+of a currency removed from config.QUOTE_CURRENCIES is kept when the interval is
+reloaded.
 
 A single MERGE statement is atomic, and unlike a multi-statement transaction,
 BigQuery retries it by itself when it conflicts with another update of the table.
 
-Two ways to write it (both idempotent: re-running an interval gives the same table).
-MERGE_SQL at the bottom selects the one in use.
+It is an upsert on the key (date, base, quote), idempotent (re-running an interval
+gives the same table):
+  - new key: inserted
+  - same key, different rate: updated, with the run's metadata
+  - same key, same rate: left untouched (metadata unchanged)
+  - key of the interval no longer returned by the API: deleted
+Requirements: the key must be unique in staging (ensured with QUALIFY, otherwise the
+MERGE fails because a target row may match only one source row) and in the target
+(existing duplicates would not be cleaned up; the unique test on the dbt model
+stg_exchange_rates catches them).
 
-A) REPLACE_INTERVAL_SQL: ON FALSE never matches, so every target row of the interval
-   is deleted and every staging row is inserted. The interval ends up exactly equal
-   to the API response.
-   Use it when:
-   - the table is raw data that should mirror the source
-   - rows can disappear from the source (they are removed here too)
-   - you want re-runs to clean up earlier damage (e.g. duplicates)
-   - staging may contain duplicate keys (no error, though they would be inserted as-is)
-   _inserted_at / _updated_at are carried over from the previous version of each key
-   (LEFT JOIN on the target), so they still mean "first seen" / "rate last changed".
-   The run metadata (_dag_run_id, _source, ...) always points to the last run that
-   wrote the row.
-   Drawback: unchanged rows are rewritten too, so every row of the interval looks
-   "new" to change tracking (CHANGES(), incremental dbt models).
-
-B) UPSERT_SQL (IN USE): upsert on the key (date, base, quote): update the rate when
-   it changed, insert new rows, leave unchanged rows untouched, delete rows of the
-   interval missing from staging.
-   Use it when:
-   - the run metadata (_dag_run_id, _source, ...) should point to the run that last
-     CHANGED the row, not the last one that reloaded it
-   - downstream jobs read only changed rows (CHANGES(), incremental dbt models, CDC)
-   Requirements: the key must be unique in staging (ensured with QUALIFY, otherwise
-   the MERGE fails because a target row may match only one source row) and in the
-   target (existing duplicates are not cleaned up, they are all matched and updated).
-   It costs about the same as A: BigQuery bills bytes scanned and DML rewrites whole
-   storage files, so skipping unchanged rows saves little.
+Why not replace the interval instead (MERGE ... ON FALSE: delete every target row of
+the interval, insert every staging row)? It gives the same keys and rates, and costs
+about the same (BigQuery bills bytes scanned, and DML rewrites whole storage files
+either way), but:
+  - every scheduled run reloads the last config.LOOKBACK_DAYS days: each row would be
+    rewritten that many times, and the run metadata (_dag_run_id, _source, ...) would
+    only tell which run last reloaded it. With the upsert it points to the run that
+    set the current rate, i.e. where a value came from;
+  - the DML statistics logged by the load task would be "all deleted, all inserted"
+    on every run, hiding the actual revisions ("2 updated");
+  - change tracking (CHANGES(), incremental dbt models, CDC) would see every reloaded
+    row as changed.
+It would only be worth it to clean up duplicates already in the target, which every
+write going through this MERGE prevents.
 """
 
-REPLACE_INTERVAL_SQL = """
-MERGE `{target}` AS t
-USING (
-    SELECT
-        stg.date, stg.base, stg.quote, stg.rate,
-        -- carry over when the key first appeared (now if it is new)
-        COALESCE(prev._inserted_at, CURRENT_TIMESTAMP()) AS _inserted_at,
-        -- carry over when the rate last changed, unless it changes now
-        IF(
-            prev.rate = stg.rate,
-            COALESCE(prev._updated_at, CURRENT_TIMESTAMP()),
-            CURRENT_TIMESTAMP()
-        ) AS _updated_at
-    FROM `{staging}` AS stg
-    LEFT JOIN (
-        -- current version of each key (one per key, in case of duplicates)
-        SELECT date, base, quote, rate, _inserted_at, _updated_at
-        FROM `{target}`
-        WHERE date BETWEEN @from_date AND @to_date
-        QUALIFY ROW_NUMBER() OVER (
-            PARTITION BY date, base, quote
-            ORDER BY _inserted_at IS NULL, _inserted_at
-        ) = 1
-    ) AS prev
-        ON prev.date = stg.date AND prev.base = stg.base AND prev.quote = stg.quote
-    WHERE stg.date BETWEEN @from_date AND @to_date
-) AS s
-ON FALSE
-WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
-    DELETE
-WHEN NOT MATCHED BY TARGET THEN
-    INSERT (
-        date, base, quote, rate,
-        _inserted_at, _updated_at, _dag_run_id, _run_type,
-        _load_from_date, _load_to_date, _source, _extracted_at
-    )
-    VALUES (
-        s.date, s.base, s.quote, s.rate,
-        s._inserted_at, s._updated_at, @dag_run_id, @run_type,
-        @from_date, @to_date, @source, @extracted_at
-    )
-"""
-
-UPSERT_SQL = """
+MERGE_SQL = """
 MERGE `{target}` AS t
 USING (
     SELECT date, base, quote, rate
@@ -117,10 +76,10 @@ WHEN NOT MATCHED BY TARGET THEN
         CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), @dag_run_id, @run_type,
         @from_date, @to_date, @source, @extracted_at
     )
--- key of the interval no longer returned by the API: delete it
-WHEN NOT MATCHED BY SOURCE AND t.date BETWEEN @from_date AND @to_date THEN
+-- key of the interval no longer returned by the API: delete it (only for the
+-- currencies this run requested, see the module docstring)
+WHEN NOT MATCHED BY SOURCE
+    AND t.date BETWEEN @from_date AND @to_date
+    AND t.base = @base AND t.quote IN UNNEST(@quotes) THEN
     DELETE
 """
-
-# The statement in use: switch to REPLACE_INTERVAL_SQL to replace the interval instead
-MERGE_SQL = UPSERT_SQL

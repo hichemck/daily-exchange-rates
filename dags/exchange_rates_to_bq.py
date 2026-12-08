@@ -3,7 +3,8 @@ Load EUR exchange rates (USD, GBP, CHF, PLN, AED, ZAR, AUD, CAD) from the Frankf
 
 The DAG works on a date interval [from_date, to_date] (both inclusive):
   1. get_interval - resolve the interval from the params or the run date
-  2. extract      - fetch the rates for the interval from the API
+  2. extract      - fetch the rates for the interval from the API, and fail if the
+                    response is empty or incomplete (transform.check_completeness)
   3. flatten      - write the records as newline-delimited JSON
   4. load         - load the file into a staging table, then upsert the interval
                     into the target table (one atomic MERGE on date, base, quote:
@@ -25,7 +26,8 @@ Every row carries metadata to trace it back to the load that wrote it:
 
 Interval:
   - Manual run: trigger with params, e.g. {"from_date": "2026-11-01", "to_date": "2026-11-30"}
-  - Scheduled run (daily): loads the previous day.
+  - Scheduled run (daily): reloads the last config.LOOKBACK_DAYS days, up to the
+    previous day, so a failed day or a revised rate is caught up by the next runs.
 
 Authentication uses a service account key stored as a JSON Airflow Variable
 named "bq_loader_sacc_key" (Admin -> Variables): paste the full content of the
@@ -67,13 +69,21 @@ from include.exchange_rates import api, assets, config, transform
             None,
             type=["null", "string"],
             format="date",
-            description="First date to load (YYYY-MM-DD). Leave empty to load the previous day.",
+            description="First date to load (YYYY-MM-DD). Leave both dates empty to reload the last days, as scheduled runs do.",
         ),
         "to_date": Param(
             None,
             type=["null", "string"],
             format="date",
-            description="Last date to load, inclusive (YYYY-MM-DD). Leave empty to use from_date.",
+            description="Last date to load, inclusive (YYYY-MM-DD). Leave empty to load from_date only.",
+        ),
+        "allow_incomplete": Param(
+            False,
+            type="boolean",
+            description=(
+                "Load the API response even if it is empty or incomplete (e.g. reloading "
+                "an old date where a currency had no rate). Missing rows are deleted."
+            ),
         ),
     },
 )
@@ -88,13 +98,20 @@ def exchange_rates_to_bq():
             run_after=context["dag_run"].run_after.date(),
         )
         print(f"Interval: {interval['from_date']} -> {interval['to_date']}")
-        return interval
+        return {**interval, "allow_incomplete": bool(params.get("allow_incomplete"))}
 
     @task(execution_timeout=config.EXTRACT_TASK_TIMEOUT)
     def extract(interval: dict) -> dict:
         source = api.rates_url(interval["from_date"], interval["to_date"])
         extracted_at = pendulum.now("UTC")
         records = api.fetch_json(source)
+
+        # Fails the task (retried: the rates may be published late) rather than load
+        # a response that would delete rows from the table
+        if interval.get("allow_incomplete"):
+            print("Completeness check skipped (allow_incomplete)")
+        else:
+            print(transform.check_completeness(records, interval))
 
         os.makedirs(config.DATA_DIR, exist_ok=True)
         raw_path = f"{config.DATA_DIR}/raw_{interval['from_date']}_{interval['to_date']}.json"
@@ -128,7 +145,7 @@ def exchange_rates_to_bq():
         from include.exchange_rates import bq
 
         if os.path.getsize(flattened_path) == 0:
-            # Don't wipe the interval if the API returned nothing (e.g. rates not published yet)
+            # Only with allow_incomplete (extract fails otherwise): don't wipe the interval
             print("No records for this interval, nothing to load")
             return
 

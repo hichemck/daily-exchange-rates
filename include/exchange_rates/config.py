@@ -2,11 +2,34 @@
 
 import os
 from datetime import timedelta
+from pathlib import Path
 
 # --- Source: Frankfurter API
 API_URL = "https://api.frankfurter.dev/v2/rates"
 BASE_CURRENCY = "eur"
 QUOTE_CURRENCIES = "usd,gbp,chf,pln,aed,zar,aud,cad"  # comma-separated list of currencies to fetch
+# The same currencies as the API returns them (upper case), e.g. to compare with records
+QUOTE_CURRENCY_CODES = [code.strip().upper() for code in QUOTE_CURRENCIES.split(",")]
+
+# Completeness check of each API response (transform.check_completeness), before
+# anything is loaded: the API returns a rate for every calendar day and currency, so
+# a response with fewer than this share of the expected (days x currencies) records
+# fails the extract task instead of being loaded. Without it, a partial response would
+# be merged as is, and the MERGE would delete the missing rows from the table.
+# 0.9 lets through a few missing quotes (the dbt fill covers them; the whole history
+# since 1999 is 99.6% complete), not a currency missing altogether (1 of 8 = 12.5%).
+# A run can skip the check with the DAG param allow_incomplete.
+MIN_COMPLETENESS = 0.9
+
+# Scheduled runs reload the last LOOKBACK_DAYS days (up to the previous day), not only
+# the previous day:
+#  - a day whose run failed (all retries) is loaded by the next runs, without a manual
+#    reload (catchup is off, so Airflow never re-creates a missed run);
+#  - recent rates are provisional (the API already serves the current day's rate):
+#    later revisions are picked up.
+# The MERGE leaves unchanged rows untouched, so reloading them costs nothing extra
+# and their metadata (_updated_at, _dag_run_id, ...) still points to the last change.
+LOOKBACK_DAYS = 7
 
 
 def _required_env(name: str) -> str:
@@ -28,6 +51,12 @@ TABLE_ID = _required_env("BQ_TABLE_ID")
 
 # Airflow Variable holding the service account key (JSON) used to write to BigQuery
 SA_KEY_VARIABLE = "bq_loader_sacc_key"
+
+# --- dbt (dbt_projects/exchange_rates), run by the exchange_rates_dbt and
+# exchange_rates_freshness DAGs from its own virtualenv (built in the Dockerfile)
+AIRFLOW_HOME = Path(os.getenv("AIRFLOW_HOME", "/usr/local/airflow"))
+DBT_PROJECT_DIR = AIRFLOW_HOME / "dbt_projects" / "exchange_rates"
+DBT_EXECUTABLE = AIRFLOW_HOME / "dbt_venv" / "bin" / "dbt"
 
 # Where intermediate files are written (shared by tasks when running locally with astro dev)
 DATA_DIR = "/tmp/exchange_rates"

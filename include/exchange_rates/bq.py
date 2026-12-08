@@ -114,6 +114,9 @@ def merge_interval(
         query_parameters=[
             bigquery.ScalarQueryParameter("from_date", "DATE", from_date),
             bigquery.ScalarQueryParameter("to_date", "DATE", to_date),
+            # currencies requested from the API: the only ones the MERGE may delete
+            bigquery.ScalarQueryParameter("base", "STRING", config.BASE_CURRENCY.upper()),
+            bigquery.ArrayQueryParameter("quotes", "STRING", config.QUOTE_CURRENCY_CODES),
             bigquery.ScalarQueryParameter("dag_run_id", "STRING", dag_run_id),
             bigquery.ScalarQueryParameter("run_type", "STRING", run_type),
             bigquery.ScalarQueryParameter("source", "STRING", source),

@@ -22,18 +22,14 @@ which profiles.yml reads. The Variable is masked in the UI and logs thanks to
 AIRFLOW__CORE__SENSITIVE_VAR_CONN_NAMES (set in the Dockerfile).
 """
 
-import os
-from pathlib import Path
-
 import pendulum
 from cosmos import DbtDag, ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig
 from cosmos.constants import LoadMode, TestBehavior
 
 from include.exchange_rates import assets, config
 
-AIRFLOW_HOME = Path(os.getenv("AIRFLOW_HOME", "/usr/local/airflow"))
-DBT_PROJECT_DIR = AIRFLOW_HOME / "dbt_projects" / "exchange_rates"
-DBT_EXECUTABLE = AIRFLOW_HOME / "dbt_venv" / "bin" / "dbt"
+DBT_PROJECT_DIR = config.DBT_PROJECT_DIR
+DBT_EXECUTABLE = config.DBT_EXECUTABLE
 
 exchange_rates_dbt = DbtDag(
     dag_id="exchange_rates_dbt",

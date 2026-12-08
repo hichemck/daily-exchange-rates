@@ -13,12 +13,13 @@ Run them with:  astro dev pytest tests/dags/test_exchange_rates_ingestion.py
 import json
 import os
 from collections import Counter
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
 from airflow.dag_processing.dagbag import DagBag
 
-from include.exchange_rates import config
+from include.exchange_rates import config, transform
 
 DAG_ID = "exchange_rates_to_bq"
 DAG_FILE = os.path.join(
@@ -173,3 +174,137 @@ def test_staging_table_gets_all_records_from_api_response(dag, extracted, fake_b
     [(sql, _)] = client.queries
     assert f"`{destination}`" in sql
     assert client.deleted == [destination]
+
+
+def test_merge_only_deletes_requested_currencies(dag, extracted, fake_bigquery):
+    """The MERGE may only delete rows of the interval and of the requested currencies.
+
+    Otherwise reloading an interval after removing a currency from
+    config.QUOTE_CURRENCIES would delete that currency's history.
+    """
+    flatten = task_function(dag, "flatten")
+    load = task_function(dag, "load")
+    load(flatten(extracted["raw_path"]), INTERVAL, extracted)
+
+    [client] = fake_bigquery.instances
+    [(sql, job_config)] = client.queries
+    params = {p.name: p for p in job_config.query_parameters}
+
+    assert str(params["from_date"].value) == INTERVAL["from_date"]
+    assert str(params["to_date"].value) == INTERVAL["to_date"]
+    assert params["base"].value == "EUR"
+    assert params["quotes"].array_type == "STRING"
+
+    # Same spelling as the API's records, or the filter would never match
+    returned = {(r["base"], r["quote"]) for r in extracted["records"]}
+    assert {base for base, _ in returned} == {params["base"].value}
+    assert {quote for _, quote in returned} == set(params["quotes"].values)
+
+    delete_clause = sql.split("WHEN NOT MATCHED BY SOURCE", 1)[1].split("DELETE", 1)[0]
+    for condition in (
+        "t.date BETWEEN @from_date AND @to_date",
+        "t.base = @base",
+        "t.quote IN UNNEST(@quotes)",
+    ):
+        assert condition in delete_clause, f"DELETE not limited by {condition!r}"
+
+
+@pytest.mark.parametrize(
+    ("from_date", "to_date", "expected"),
+    [
+        # scheduled run: the last LOOKBACK_DAYS days, up to the previous day
+        (None, None, ("2026-12-01", "2026-12-07")),
+        # manual runs: exactly what was asked
+        ("2026-11-03", None, ("2026-11-03", "2026-11-03")),
+        ("1999-01-01", "2026-12-07", ("1999-01-01", "2026-12-07")),
+    ],
+)
+def test_resolve_interval(from_date, to_date, expected):
+    interval = transform.resolve_interval(
+        from_date, to_date, run_after=date(2026, 12, 8), lookback_days=7
+    )
+    assert (interval["from_date"], interval["to_date"]) == expected
+
+
+def test_scheduled_interval_uses_configured_lookback():
+    interval = transform.resolve_interval(None, None, run_after=date(2026, 12, 8))
+    days = date.fromisoformat(interval["to_date"]) - date.fromisoformat(interval["from_date"])
+    assert days.days + 1 == config.LOOKBACK_DAYS
+    assert interval["to_date"] == "2026-12-07"  # never the current, provisional day
+
+
+@pytest.mark.parametrize(
+    ("from_date", "to_date", "lookback_days"),
+    [
+        ("2026-12-07", "2026-12-01", 7),  # to_date before from_date
+        (None, "2026-12-07", 7),  # to_date alone is ambiguous
+        (None, None, 0),  # empty lookback
+    ],
+)
+def test_resolve_interval_rejects_invalid_input(from_date, to_date, lookback_days):
+    with pytest.raises(ValueError):
+        transform.resolve_interval(
+            from_date, to_date, run_after=date(2026, 12, 8), lookback_days=lookback_days
+        )
+
+
+def records_for(interval, quotes, skip=()):
+    """One record per day of the interval and quote, except the (date, quote) in skip."""
+    start = date.fromisoformat(interval["from_date"])
+    days = (date.fromisoformat(interval["to_date"]) - start).days + 1
+    return [
+        {"date": day, "base": "EUR", "quote": quote, "rate": 1.0}
+        for day in ((start + timedelta(days=i)).isoformat() for i in range(days))
+        for quote in quotes
+        if (day, quote) not in skip
+    ]
+
+
+WEEK = {"from_date": "2026-12-01", "to_date": "2026-12-07"}
+QUOTES = config.QUOTE_CURRENCY_CODES
+
+
+def test_complete_response_passes_the_check():
+    assert "56 records" in transform.check_completeness(records_for(WEEK, QUOTES), WEEK)
+
+
+def test_a_few_missing_quotes_pass_the_check():
+    # one currency missing one day: filled by dbt, not worth failing the load
+    records = records_for(WEEK, QUOTES, skip={("2026-12-03", "PLN")})
+    transform.check_completeness(records, WEEK)
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        pytest.param([], id="empty response"),
+        pytest.param(records_for(WEEK, QUOTES[1:]), id="one currency missing"),
+        pytest.param(
+            records_for({"from_date": "2026-12-01", "to_date": "2026-12-05"}, QUOTES),
+            id="last two days missing",
+        ),
+    ],
+)
+def test_empty_or_incomplete_response_fails_the_check(records):
+    with pytest.raises(ValueError):
+        transform.check_completeness(records, WEEK)
+
+
+def test_extract_fails_on_incomplete_response_unless_allowed(dag, tmp_path, monkeypatch):
+    """The extract task stops an incomplete response before it is loaded (and deleted)."""
+    extract = task_function(dag, "extract")
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    incomplete = records_for(WEEK, QUOTES[1:])
+    monkeypatch.setattr(extract.__globals__["api"], "fetch_json", lambda url: incomplete)
+
+    with pytest.raises(ValueError, match="Incomplete API response"):
+        extract(WEEK)
+
+    # explicit override (DAG param allow_incomplete): extracted as is
+    result = extract({**WEEK, "allow_incomplete": True})
+    with open(result["raw_path"]) as f:
+        assert len(json.load(f)) == len(incomplete)
+
+
+def test_allow_incomplete_param_defaults_to_false(dag):
+    assert dag.params["allow_incomplete"] is False

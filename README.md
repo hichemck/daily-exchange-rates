@@ -35,6 +35,7 @@ Frankfurter API ──> exchange_rates_to_bq (Airflow DAG, daily)
 | --- | --- |
 | `dags/exchange_rates_to_bq.py` | DAG loading the rates from the API into the raw BigQuery table (daily, or any interval on demand) |
 | `dags/exchange_rates_dbt.py` | DAG running the dbt project with [Cosmos](https://github.com/astronomer/astronomer-cosmos), triggered by each load |
+| `dags/exchange_rates_freshness.py` | DAG checking every day (06:00 UTC) that the raw data is up to date (`dbt source freshness`) |
 | `include/exchange_rates/` | Loader code: settings (`config.py`), API client, transformations, BigQuery and SQL |
 | `dbt_projects/exchange_rates/` | dbt project: models, tests, `profiles.yml`, dbt `requirements.txt` |
 | `tests/dags/` | Tests of the two DAGs |
@@ -238,17 +239,33 @@ Other useful commands: `astro dev stop`, `astro dev restart` (e.g. after changin
 
 ### 8. Load the data
 
-1. In the Airflow UI, **unpause** both DAGs: `exchange_rates_to_bq` and
-   `exchange_rates_dbt`.
+1. In the Airflow UI, **unpause** the three DAGs: `exchange_rates_to_bq`,
+   `exchange_rates_dbt` and `exchange_rates_freshness`.
 2. Load the history once: trigger `exchange_rates_to_bq` with parameters
    (**Trigger** button), e.g. `from_date` = `1999-01-01` and `to_date` = yesterday.
    This creates the raw table and loads every currency since 1999 in one run.
 3. When the load succeeds, `exchange_rates_dbt` starts by itself: it builds and
    tests `stg_exchange_rates`, then `fct_daily_exchange_rates`, in `BQ_DATASET_ID`.
 
-From then on, `exchange_rates_to_bq` loads the previous day every day, and each load
-triggers dbt. Reloading an interval is safe: the load replaces the interval instead
-of duplicating rows.
+From then on, `exchange_rates_to_bq` runs every day and reloads the last 7 days, up
+to the previous day (`LOOKBACK_DAYS` in `include/exchange_rates/config.py`): a day
+whose run failed is loaded by the next runs, and revised rates are picked up. Each
+load triggers dbt. Reloading an interval is safe: the load replaces the interval
+instead of duplicating rows, leaves unchanged rows untouched, and only deletes rows
+of the currencies it requested.
+
+**Data checks.** A successful run is only worth something if it means the data is
+right, so the pipeline fails instead of loading or showing bad data:
+
+| Check | Fails when | Where |
+| --- | --- | --- |
+| Completeness of the API response | the response is empty, or has less than 90% of the expected records (days x currencies), e.g. a currency missing: loading it would delete the missing rows | `extract` task (`transform.check_completeness`, `MIN_COMPLETENESS`) |
+| Freshness of the raw table | the latest rate date is 3 or more days old (warns at 2): the loads stopped, failed or brought nothing new | `exchange_rates_freshness` DAG, rule in `models/staging/_sources.yml` |
+| Age of filled rates | a rate is carried forward for more than 3 days (`max_fill_age_days`): a currency stopped being published | dbt test `assert_fct_daily_exchange_rates_fill_age` |
+
+To load a response the completeness check refuses on purpose (e.g. reloading an old
+date on which a currency had no rate), trigger `exchange_rates_to_bq` with
+`allow_incomplete` checked.
 
 Check the result in BigQuery:
 
@@ -301,6 +318,7 @@ dbt debug                                   # check the connection
 dbt build                                   # run + test every model, in the dev dataset
 dbt build -s stg_exchange_rates             # one model
 dbt build -s +fct_daily_exchange_rates      # a model and everything it depends on
+dbt source freshness                        # is the raw table up to date?
 ```
 
 Environment variables used by dbt:
@@ -342,6 +360,9 @@ access: the BigQuery client is faked, and dbt is only parsed (by Cosmos).
 | dbt `Unable to load PEM file` | `BQ_SA_KEY_JSON` is empty or not the key's JSON (step 5). |
 | BigQuery `Access Denied` / `Permission ... denied` | The service account misses a role, or the dataset doesn't exist or is in another location (steps 3 and 4). |
 | BigQuery `DML ... not supported` / sandbox errors | Billing isn't enabled on the project (step 2). |
+| `extract` fails with `Incomplete API response` / `The API returned no records` | The API returned too few records (the error lists them per currency). Check the API; it is retried, and the next daily runs reload the days. If expected (old date with a missing currency), trigger with `allow_incomplete`. |
+| `exchange_rates_freshness` fails | No new rate date for 3 days: check the last runs of `exchange_rates_to_bq` (paused? failing?). Once a load succeeds, the check passes again. |
+| `assert_fct_daily_exchange_rates_fill_age` fails | A currency has had no rate for more than 3 days while others have: check it in the API. |
 | `assert_fct_daily_exchange_rates_all_currencies` fails | Some dates miss a currency with no earlier rate to fill from: load its history (step 8.2). |
 | Port 8080 / 5432 already in use | Stop the other containers, or [change the ports](https://www.astronomer.io/docs/astro/cli/troubleshoot-locally#ports-are-not-available-for-my-local-airflow-webserver). |
 
