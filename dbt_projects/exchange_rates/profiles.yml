@@ -1,0 +1,52 @@
+# Connections to BigQuery, one target per place dbt runs from. Both connect with the
+# same service account key, read from the environment variable BQ_SA_KEY_JSON (the
+# key's JSON as a string) and parsed here field by field. No secret is stored in
+# this file.
+#
+# prod: runs by Airflow (Cosmos, dags/exchange_rates_dbt.py selects it explicitly).
+#   The DAG sets BQ_SA_KEY_JSON from the Airflow Variable "bq_loader_sacc_key".
+#   Builds the models in BQ_DATASET_ID.
+#
+# dev (default): local runs from a terminal, see the repository README.md ("Running dbt locally").
+#   Same connection as prod (YAML merge of the prod settings): export
+#   BQ_SA_KEY_JSON="$(cat /path/to/key.json)" first. Only the dataset differs: models
+#   are built in DBT_DEV_DATASET, so local runs never
+#   touch the models Airflow builds. The sources still read the raw table loaded by
+#   Airflow (see _sources.yml). Pick another target with DBT_TARGET or --target.
+#
+# If BQ_SA_KEY_JSON is missing or not JSON, fromjson(..., {}) falls back to an empty
+# key: dbt can still parse the project (Cosmos runs `dbt ls` when the DAG is parsed,
+# with the variable still holding its unrendered Airflow template); only a real run
+# (or `dbt debug`) needs the key.
+#
+# Project / dataset come from the same required environment variables as
+# include/exchange_rates/config.py (BQ_PROJECT_ID / BQ_DATASET_ID, no defaults):
+# see .env.example at the repository root.
+exchange_rates:
+  target: "{{ env_var('DBT_TARGET', 'dev') }}"
+  outputs:
+    prod: &prod
+      type: bigquery
+      method: service-account-json
+      project: "{{ env_var('BQ_PROJECT_ID') }}"
+      dataset: "{{ env_var('BQ_DATASET_ID') }}"
+      location: EU
+      threads: 4
+      # Timeouts and retries of each dbt query (same spirit as the loader's)
+      job_execution_timeout_seconds: 600
+      job_retries: 3
+      keyfile_json:
+        type: service_account
+        project_id: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('project_id', '') }}"
+        private_key_id: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('private_key_id', '') }}"
+        private_key: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('private_key', '') }}"
+        client_email: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('client_email', '') }}"
+        client_id: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('client_id', '') }}"
+        auth_uri: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('auth_uri', '') }}"
+        token_uri: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('token_uri', '') }}"
+        auth_provider_x509_cert_url: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('auth_provider_x509_cert_url', '') }}"
+        client_x509_cert_url: "{{ fromjson(env_var('BQ_SA_KEY_JSON', ''), {}).get('client_x509_cert_url', '') }}"
+    dev:
+      # everything from prod (key included), except the dataset
+      <<: *prod
+      dataset: "{{ env_var('DBT_DEV_DATASET') }}"

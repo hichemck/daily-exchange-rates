@@ -6,3 +6,9 @@ logs/
 .venv
 airflow.db
 airflow.cfg
+# dbt artifacts and local virtualenvs (built in the image, not copied)
+**/.venv
+dbt_projects/*/target
+dbt_projects/*/logs
+dbt_projects/*/dbt_packages
+dbt_projects/*/.user.yml

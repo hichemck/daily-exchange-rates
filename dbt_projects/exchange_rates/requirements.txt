@@ -1,0 +1,5 @@
+# dbt and its BigQuery adapter, for this project only.
+# Installed in the Airflow image's dbt_venv (Dockerfile) and in your local virtualenv
+# (repository README.md, "Running dbt locally"): keep both on the same versions.
+dbt-core==1.12.8
+dbt-bigquery==1.11.3

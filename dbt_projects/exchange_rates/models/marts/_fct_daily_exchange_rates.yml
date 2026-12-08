@@ -1,0 +1,52 @@
+version: 2
+
+models:
+  - name: fct_daily_exchange_rates
+    description: >
+      Analytics ready EUR exchange rates: one row per rate date (ECB publication
+      day) and quote currency, with no missing quote. A quote missing from the raw
+      data on a date is filled with the currency's last available rate from an
+      earlier date (is_filled = true, rate_source_date = date of that rate).
+      Rebuilt in full on each run.
+    columns:
+      - name: rate_key
+        description: "Natural key: <rate_date>_<base_currency>_<quote_currency>."
+        data_tests:
+          - unique
+          - not_null
+      - name: rate_date
+        description: Date the rate applies to (a date with at least one published quote).
+        data_tests:
+          - not_null
+      - name: base_currency
+        description: Currency the rate is expressed from (1 unit of it).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["EUR"]
+      - name: quote_currency
+        description: Currency the rate converts to.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["USD", "GBP", "CHF", "PLN", "AED", "ZAR", "AUD", "CAD"]
+      - name: rate
+        description: >
+          Units of quote_currency for 1 unit of base_currency: the rate published
+          on rate_date, or the last one published before it if is_filled.
+        data_tests:
+          - not_null
+      - name: is_filled
+        description: True when no rate was published on rate_date and the last available one was carried forward.
+        data_tests:
+          - not_null
+      - name: rate_source_date
+        description: Date the rate was published (rate_date unless is_filled).
+        data_tests:
+          - not_null
+      - name: rate_age_days
+        description: Days between rate_source_date and rate_date (0 unless is_filled).
+        data_tests:
+          - not_null

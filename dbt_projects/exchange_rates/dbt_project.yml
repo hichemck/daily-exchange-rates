@@ -1,0 +1,33 @@
+# dbt project building models on top of the raw exchange rates table loaded by the
+# exchange_rates_to_bq DAG. Run by Airflow through Cosmos (dags/exchange_rates_dbt.py,
+# "prod" target) and locally from a terminal ("dev" target, see the repository README.md).
+name: exchange_rates
+version: "1.0.0"
+profile: exchange_rates
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+clean-targets: ["target", "dbt_packages"]
+
+vars:
+  # Quote currencies every rate date must have in the marts (upper case), tested by
+  # tests/assert_fct_daily_exchange_rates_all_currencies.sql. Keep in sync with
+  # QUOTE_CURRENCIES in include/exchange_rates/config.py (what the loader fetches)
+  # and with the accepted_values tests of the models.
+  quote_currencies: ["USD", "GBP", "CHF", "PLN", "AED", "ZAR", "AUD", "CAD"]
+  # Longest a rate may be carried forward (fct_daily_exchange_rates.rate_age_days),
+  # tested by tests/assert_fct_daily_exchange_rates_fill_age.sql. The longest gap in
+  # the data since 1999 is 2 days.
+  max_fill_age_days: 3
+
+models:
+  exchange_rates:
+    staging:
+      # Tables rebuilt in full on each run (small data: a full rebuild costs about
+      # as much as an incremental one and never drifts from the raw table)
+      +materialized: table
+    marts:
+      # Tables built for analysis (see each model's config)
+      +materialized: table
