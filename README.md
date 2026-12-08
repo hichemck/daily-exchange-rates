@@ -21,6 +21,8 @@ Your Astro project contains the following files and folders:
 Deploy Your Project Locally
 ===========================
 
+Before the first start, copy `.env.example` to `.env` and fill in the BigQuery project, dataset and table (`BQ_PROJECT_ID`, `BQ_DATASET_ID`, `BQ_TABLE_ID`): the code has no defaults for them. `.env` is git-ignored; `astro dev` loads it into the Airflow containers.
+
 Start Airflow on your local machine by running 'astro dev start'.
 
 This command will spin up five Docker containers on your machine, each for a different Airflow component:

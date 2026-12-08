@@ -3,12 +3,12 @@ version: 2
 sources:
   - name: exchange_rates_raw
     description: Raw tables loaded by the exchange_rates_to_bq Airflow DAG.
-    # Same defaults as include/exchange_rates/config.py
-    database: "{{ env_var('BQ_PROJECT_ID', 'cedar-league-516812-u6') }}"
-    schema: "{{ env_var('BQ_DATASET_ID', 'exchange_rates') }}"
+    # Same environment variables as include/exchange_rates/config.py (required)
+    database: "{{ env_var('BQ_PROJECT_ID') }}"
+    schema: "{{ env_var('BQ_DATASET_ID') }}"
     tables:
       - name: daily_exchange_rates_raw
-        identifier: "{{ env_var('BQ_TABLE_ID', 'daily_exchange_rates_raw') }}"
+        identifier: "{{ env_var('BQ_TABLE_ID') }}"
         description: >
           EUR exchange rates from the Frankfurter API, one row per date, base and
           quote currency, upserted by interval. Columns starting with _ are load

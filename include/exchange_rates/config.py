@@ -8,10 +8,23 @@ API_URL = "https://api.frankfurter.dev/v2/rates"
 BASE_CURRENCY = "eur"
 QUOTE_CURRENCIES = "usd,gbp,chf,pln,aed,zar,aud,cad"  # comma-separated list of currencies to fetch
 
-# --- Destination: BigQuery
-PROJECT_ID = os.getenv("BQ_PROJECT_ID", "cedar-league-516812-u6")
-DATASET_ID = os.getenv("BQ_DATASET_ID", "exchange_rates")
-TABLE_ID = os.getenv("BQ_TABLE_ID", "daily_exchange_rates_raw")
+
+def _required_env(name: str) -> str:
+    """Value of a required environment variable, with a clear error if it is unset."""
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(
+            f"Environment variable {name} is not set: see .env.example for the "
+            "variables to set (in .env for astro dev, or in the deployment settings)."
+        )
+    return value
+
+
+# --- Destination: BigQuery. No defaults in the code: set them in the environment
+# (.env for astro dev, see .env.example). Also read by the dbt project.
+PROJECT_ID = _required_env("BQ_PROJECT_ID")
+DATASET_ID = _required_env("BQ_DATASET_ID")
+TABLE_ID = _required_env("BQ_TABLE_ID")
 
 # Airflow Variable holding the service account key (JSON) used to write to BigQuery
 SA_KEY_VARIABLE = "bq_loader_sacc_key"

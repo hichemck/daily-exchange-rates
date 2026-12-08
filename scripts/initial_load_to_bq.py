@@ -1,11 +1,12 @@
 import json
+import os
 
 from google.cloud import bigquery
 
-# BigQuery destination: replace with your own project, dataset and table
-PROJECT_ID = "cedar-league-516812-u6"
-DATASET_ID = "exchange_rates"
-TABLE_ID = "daily_exchange_rates"
+# BigQuery destination, from the environment (see .env.example)
+PROJECT_ID = os.environ["BQ_PROJECT_ID"]
+DATASET_ID = os.environ["BQ_DATASET_ID"]
+TABLE_ID = os.environ["BQ_TABLE_ID"]
 
 # Flatten json records
 with open('data.json') as f:

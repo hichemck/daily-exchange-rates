@@ -5,12 +5,12 @@
 #
 # prod: runs by Airflow (Cosmos, dags/exchange_rates_dbt.py selects it explicitly).
 #   The DAG sets BQ_SA_KEY_JSON from the Airflow Variable "bq_loader_sacc_key".
-#   Builds the models in BQ_DATASET_ID (default exchange_rates).
+#   Builds the models in BQ_DATASET_ID.
 #
 # dev (default): local runs from a terminal, see README.md ("Running dbt locally").
 #   Same connection as prod (YAML merge of the prod settings): export
 #   BQ_SA_KEY_JSON="$(cat /path/to/key.json)" first. Only the dataset differs: models
-#   are built in DBT_DEV_DATASET (default exchange_rates_dev), so local runs never
+#   are built in DBT_DEV_DATASET, so local runs never
 #   touch the models Airflow builds. The sources still read the raw table loaded by
 #   Airflow (see _sources.yml). Pick another target with DBT_TARGET or --target.
 #
@@ -19,16 +19,17 @@
 # with the variable still holding its unrendered Airflow template); only a real run
 # (or `dbt debug`) needs the key.
 #
-# Project / dataset default to the same values as include/exchange_rates/config.py
-# (BQ_PROJECT_ID / BQ_DATASET_ID environment variables override both).
+# Project / dataset come from the same required environment variables as
+# include/exchange_rates/config.py (BQ_PROJECT_ID / BQ_DATASET_ID, no defaults):
+# see .env.example at the repository root.
 exchange_rates:
   target: "{{ env_var('DBT_TARGET', 'dev') }}"
   outputs:
     prod: &prod
       type: bigquery
       method: service-account-json
-      project: "{{ env_var('BQ_PROJECT_ID', 'cedar-league-516812-u6') }}"
-      dataset: "{{ env_var('BQ_DATASET_ID', 'exchange_rates') }}"
+      project: "{{ env_var('BQ_PROJECT_ID') }}"
+      dataset: "{{ env_var('BQ_DATASET_ID') }}"
       location: EU
       threads: 4
       # Timeouts and retries of each dbt query (same spirit as the loader's)
@@ -48,4 +49,4 @@ exchange_rates:
     dev:
       # everything from prod (key included), except the dataset
       <<: *prod
-      dataset: "{{ env_var('DBT_DEV_DATASET', 'exchange_rates_dev') }}"
+      dataset: "{{ env_var('DBT_DEV_DATASET') }}"
