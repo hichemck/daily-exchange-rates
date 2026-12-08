@@ -11,7 +11,7 @@ of it and shows exactly which model / test failed.
 Tests reading several models run in their own task, after all of those models.
 
 dbt project: dbt_projects/exchange_rates (models, tests, profiles.yml), a standalone
-project that can also be run locally (see its README.md); Airflow uses its "prod"
+project that can also be run locally (see README.md, "Running dbt locally"); Airflow uses its "prod"
 target.
 dbt runs from its own virtualenv (dbt_venv, built in the Dockerfile) to keep its
 dependencies apart from Airflow's.

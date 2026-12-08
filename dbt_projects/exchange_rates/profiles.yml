@@ -7,7 +7,7 @@
 #   The DAG sets BQ_SA_KEY_JSON from the Airflow Variable "bq_loader_sacc_key".
 #   Builds the models in BQ_DATASET_ID.
 #
-# dev (default): local runs from a terminal, see README.md ("Running dbt locally").
+# dev (default): local runs from a terminal, see the repository README.md ("Running dbt locally").
 #   Same connection as prod (YAML merge of the prod settings): export
 #   BQ_SA_KEY_JSON="$(cat /path/to/key.json)" first. Only the dataset differs: models
 #   are built in DBT_DEV_DATASET, so local runs never

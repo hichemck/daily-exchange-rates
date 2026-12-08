@@ -1,6 +1,6 @@
 # dbt project building models on top of the raw exchange rates table loaded by the
 # exchange_rates_to_bq DAG. Run by Airflow through Cosmos (dags/exchange_rates_dbt.py,
-# "prod" target) and locally from a terminal ("dev" target, see README.md).
+# "prod" target) and locally from a terminal ("dev" target, see the repository README.md).
 name: exchange_rates
 version: "1.0.0"
 profile: exchange_rates
