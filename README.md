@@ -11,7 +11,7 @@ Frankfurter API ──> exchange_rates_to_bq (Airflow DAG, daily)
                            v
                     exchange_rates_dbt (Airflow DAG, dbt run by Cosmos)
                       ├─ stg_exchange_rates        clean, typed rates
-                      └─ fct_daily_exchange_rates  every currency on every date,
+                      └─ fct_daily_exchange_rates  every currency on every calendar day,
                                                    missing quotes filled with the last rate
 ```
 
@@ -261,7 +261,7 @@ right, so the pipeline fails instead of loading or showing bad data:
 | --- | --- | --- |
 | Completeness of the API response | the response is empty, or has less than 90% of the expected records (days x currencies), e.g. a currency missing: loading it would delete the missing rows | `extract` task (`transform.check_completeness`, `MIN_COMPLETENESS`) |
 | Freshness of the raw table | the latest rate date is 3 or more days old (warns at 2): the loads stopped, failed or brought nothing new | `exchange_rates_freshness` DAG, rule in `models/staging/_sources.yml` |
-| Age of filled rates | a rate is carried forward for more than 3 days (`max_fill_age_days`): a currency stopped being published | dbt test `assert_fct_daily_exchange_rates_fill_age` |
+| Age of filled rates | on a publication day, a rate is carried forward for more than 3 days (`max_fill_age_days`): a currency stopped being published | dbt test `assert_fct_daily_exchange_rates_fill_age` |
 
 To load a response the completeness check refuses on purpose (e.g. reloading an old
 date on which a currency had no rate), trigger `exchange_rates_to_bq` with
@@ -292,12 +292,13 @@ write only to the dev dataset, so they never overwrite what Airflow builds.
 **Models**
 
 - `stg_exchange_rates`: clean, typed rates, one row per date and quote currency.
-- `fct_daily_exchange_rates`: every quote currency on every rate date. A quote
-  missing on a date gets the currency's last published rate, flagged with
+- `fct_daily_exchange_rates`: every quote currency on every calendar day, up to
+  today. A quote with no rate on a date (weekend, holiday, or missing from the
+  data) gets the currency's last published rate, flagged with
   `is_filled`, `rate_source_date` and `rate_age_days`.
 
 Both are tables rebuilt in full on each run (the data is small). Their tests check
-keys, accepted currencies, positive rates, that every date has every currency of the
+keys, accepted currencies, positive rates, that every day has every currency of the
 `quote_currencies` variable in `dbt_project.yml`, and that filled values match an
 earlier published rate.
 
@@ -363,7 +364,7 @@ access: the BigQuery client is faked, and dbt is only parsed (by Cosmos).
 | `extract` fails with `Incomplete API response` / `The API returned no records` | The API returned too few records (the error lists them per currency). Check the API; it is retried, and the next daily runs reload the days. If expected (old date with a missing currency), trigger with `allow_incomplete`. |
 | `exchange_rates_freshness` fails | No new rate date for 3 days: check the last runs of `exchange_rates_to_bq` (paused? failing?). Once a load succeeds, the check passes again. |
 | `assert_fct_daily_exchange_rates_fill_age` fails | A currency has had no rate for more than 3 days while others have: check it in the API. |
-| `assert_fct_daily_exchange_rates_all_currencies` fails | Some dates miss a currency with no earlier rate to fill from: load its history (step 8.2). |
+| `assert_fct_daily_exchange_rates_all_currencies` fails | Some days miss a currency with no earlier rate to fill from: load its history (step 8.2). |
 | Port 8080 / 5432 already in use | Stop the other containers, or [change the ports](https://www.astronomer.io/docs/astro/cli/troubleshoot-locally#ports-are-not-available-for-my-local-airflow-webserver). |
 
 To deploy to Astronomer instead of running locally, see

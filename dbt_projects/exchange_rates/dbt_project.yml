@@ -17,9 +17,10 @@ vars:
   # QUOTE_CURRENCIES in include/exchange_rates/config.py (what the loader fetches)
   # and with the accepted_values tests of the models.
   quote_currencies: ["USD", "GBP", "CHF", "PLN", "AED", "ZAR", "AUD", "CAD"]
-  # Longest a rate may be carried forward (fct_daily_exchange_rates.rate_age_days),
-  # tested by tests/assert_fct_daily_exchange_rates_fill_age.sql. The longest gap in
-  # the data since 1999 is 2 days.
+  # Longest a rate may be carried forward (fct_daily_exchange_rates.rate_age_days)
+  # on a publication day, tested by tests/assert_fct_daily_exchange_rates_fill_age.sql
+  # (weekends and holidays are not checked). The longest gap in the data since 1999
+  # is 2 days.
   max_fill_age_days: 3
 
 models:

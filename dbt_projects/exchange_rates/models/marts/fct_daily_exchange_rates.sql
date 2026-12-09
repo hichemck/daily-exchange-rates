@@ -1,14 +1,15 @@
--- Analytics ready daily rates: every quote currency on every rate date.
+-- Analytics ready daily rates: every quote currency on every calendar day.
 --
--- The raw data can miss a quote on a date where the others were published. Such a
--- gap is filled with the currency's last available rate (from the latest earlier
--- date that has one), and flagged with is_filled / rate_source_date, so the
--- published rates stay distinguishable from the carried-forward ones.
+-- A date can have no published rate for a currency: on weekends and holidays nothing
+-- is published, and the raw data can miss a quote on a date where the others were
+-- published. Such a gap is filled with the currency's last available rate (from the
+-- latest earlier date that has one), and flagged with is_filled / rate_source_date,
+-- so the published rates stay distinguishable from the carried-forward ones.
 --
--- Grid: the dates are the rate dates present in stg_exchange_rates (dates with at
--- least one quote, i.e. publication days: no weekends or holidays), the currencies
--- are every quote currency seen for the base. A currency has no row before its
--- first published rate (nothing to carry forward yet).
+-- Grid: the dates are every calendar day from the base's first rate date to today
+-- (or its last rate date, if later), the currencies are every quote currency seen
+-- for the base. A currency has no row before its first published rate (nothing to
+-- carry forward yet). Today's rate is filled until it is published and loaded.
 --
 -- Materialized as a table rebuilt in full on each run: a late or corrected rate in
 -- the staging model can change the filled values of every later date, which an
@@ -33,10 +34,17 @@ with rates as (
 
 ),
 
+-- every calendar day, weekends and holidays included, from the base's first rate
+-- date to today (current_date() is UTC). greatest() keeps a rate dated after today.
 rate_dates as (
 
-    select distinct base_currency, rate_date
-    from rates
+    select base_currency, rate_date
+    from (
+        select base_currency, min(rate_date) as first_date, max(rate_date) as last_date
+        from rates
+        group by base_currency
+    ),
+    unnest(generate_date_array(first_date, greatest(last_date, current_date()))) as rate_date
 
 ),
 
