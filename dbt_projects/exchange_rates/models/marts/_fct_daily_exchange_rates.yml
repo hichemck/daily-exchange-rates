@@ -3,11 +3,13 @@ version: 2
 models:
   - name: fct_daily_exchange_rates
     description: >
-      Analytics ready EUR exchange rates: one row per rate date (ECB publication
-      day) and quote currency, with no missing quote. A quote missing from the raw
-      data on a date is filled with the currency's last available rate from an
-      earlier date (is_filled = true, rate_source_date = date of that rate).
-      Rebuilt in full on each run.
+      Analytics ready EUR exchange rates: one row per calendar day (weekends and
+      holidays included, up to today) and quote currency, with no missing quote. A
+      quote with no published rate on a date (no publication that day, or missing
+      from the raw data) is filled with the currency's last available rate from an
+      earlier date (is_filled = true, rate_source_date = date of that rate). For
+      publication days only, keep the rows whose date has a published rate in
+      stg_exchange_rates. Rebuilt in full on each run.
     columns:
       - name: rate_key
         description: "Natural key: <rate_date>_<base_currency>_<quote_currency>."
@@ -15,7 +17,7 @@ models:
           - unique
           - not_null
       - name: rate_date
-        description: Date the rate applies to (a date with at least one published quote).
+        description: Calendar day the rate applies to (every day, weekends and holidays included).
         data_tests:
           - not_null
       - name: base_currency

@@ -1,16 +1,20 @@
--- Every rate date has a rate for every expected quote currency (var
+-- Every calendar day has a rate for every expected quote currency (var
 -- quote_currencies), whether published that day or carried forward: returns the
 -- (date, currency) pairs missing from fct_daily_exchange_rates.
 --
 -- The expected currencies come from the project, not from the data: the test also
 -- fails if a currency is missing from the raw data altogether, or if a date comes
--- before a currency's first rate. The dates checked are those of
--- stg_exchange_rates, so a date missing from the mart entirely is caught too.
+-- before a currency's first rate. The dates checked are every day from the first
+-- rate date of stg_exchange_rates to today, built independently of the mart, so a
+-- date missing from the mart entirely (e.g. a weekend) is caught too.
 
 with rate_dates as (
 
-    select distinct rate_date
-    from {{ ref('stg_exchange_rates') }}
+    select rate_date
+    from unnest(generate_date_array(
+        (select min(rate_date) from {{ ref('stg_exchange_rates') }}),
+        current_date()
+    )) as rate_date
 
 ),
 
